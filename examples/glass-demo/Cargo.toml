@@ -1,0 +1,11 @@
+[package]
+name = "glass-demo"
+description = "Showcase demo for libglass and libglass-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libglass.workspace = true
+libglass-ui.workspace = true
+image.workspace = true

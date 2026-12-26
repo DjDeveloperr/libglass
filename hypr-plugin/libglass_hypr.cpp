@@ -1,0 +1,1530 @@
+// =============================================================================
+// libglass_hypr.so — Unified Real-Time 240 Hz Hyprland 0.56.2 Liquid Glass Engine
+//
+// Single compositor-native GPU Liquid Glass engine unifying:
+//   1. Generic multi-region SHM protocol (`/dev/shm/libglass-<euid>`, libglass.h)
+//      — ANY app (Spotlight, custom HUDs, browsers, Electron/GTK/Qt/wgpu apps)
+//        gets automatic 240 Hz compositor-native Liquid Glass by publishing
+//        regions in window-local logical coordinates.
+//   2. Built-in compatibility bridge for legacy Orion SHM (`/dev/shm/orion-glass-<euid>`)
+//   3. Declarative window rules (`foot`, `footclient`, `lyra`)
+//   4. Layer-shell overlay rule (`omarchy-osd`)
+//
+// Optics:
+//   - Single uniform separable Gaussian optical frost (zero inner blur cutoff!)
+//   - Per-corner Apple Core Animation continuous corner SDF + circular capsule SDF
+//   - Smooth C^2 cubic-Hermite edge bevel Snell refraction + chromatic dispersion
+//   - Uniform smoked-crystal optical absorption + adaptive bright-backdrop guard
+//   - Focus-aware 360-degree hairline specular rim with bright-bg damping
+//   - Optional canvas-edge-faded floating drop shadow
+//   - Full workspace-slide (m_renderOffset + m_floatingOffset) & damage tracking
+//
+// SPDX-License-Identifier: MIT
+// =============================================================================
+
+#include "libglass.h"
+
+#include <hyprland/src/plugins/PluginAPI.hpp>
+#include <hyprland/src/Compositor.hpp>
+#include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/desktop/view/LayerSurface.hpp>
+#include <hyprland/src/desktop/state/WindowState.hpp>
+#include <hyprland/src/desktop/state/FocusState.hpp>
+#include <hyprland/src/output/Monitor.hpp>
+#include <hyprland/src/render/Renderer.hpp>
+#include <hyprland/src/render/OpenGL.hpp>
+#include <hyprland/src/render/gl/GLFramebuffer.hpp>
+#include <hyprland/src/render/pass/PassElement.hpp>
+#include <hyprland/src/render/decorations/IHyprWindowDecoration.hpp>
+#include <hyprland/src/event/EventBus.hpp>
+
+#include <GLES3/gl32.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fcntl.h>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+static HANDLE            g_pHandle   = nullptr;
+static std::atomic<bool> g_unloading = false;
+
+// Padding matching ~/.config/omarchy/plugins/dj.osd/Osd.qml
+constexpr float OSD_PAD_LEFT   = 36.0f;
+constexpr float OSD_PAD_RIGHT  = 36.0f;
+constexpr float OSD_PAD_TOP    = 28.0f;
+constexpr float OSD_PAD_BOTTOM = 44.0f;
+
+// -----------------------------------------------------------------------------
+// Legacy Orion SHM Compatibility Bridge (`/dev/shm/orion-glass-<euid>`)
+// Allows Orion to seamlessly run on `libglass_hypr.so` without requiring any
+// simultaneous binary rebuild. If Orion migrates to `/dev/shm/libglass-<euid>`,
+// the native libglass protocol automatically takes precedence.
+// -----------------------------------------------------------------------------
+constexpr uint32_t ORION_GLASS_MAGIC   = 0x4F52474Cu; // 'ORGL'
+constexpr uint32_t ORION_GLASS_VERSION = 1u;
+constexpr size_t   ORION_GLASS_SLOTS   = 8;
+
+struct OrionGlassSlot {
+    int32_t  pid;
+    float    win_w;
+    float    win_h;
+    float    x;
+    float    y;
+    float    w;
+    float    h;
+    uint32_t is_dark;
+    uint32_t seq;
+};
+
+struct OrionGlassShm {
+    uint32_t       magic;
+    uint32_t       version;
+    uint32_t       plugin_alive;
+    uint32_t       _pad;
+    OrionGlassSlot slots[ORION_GLASS_SLOTS];
+};
+
+// -----------------------------------------------------------------------------
+// Shared-Memory Host Manager (Native libglass + Legacy Orion Bridge)
+// -----------------------------------------------------------------------------
+class CGlassShmHost {
+  public:
+    void init() {
+        initNative();
+        initOrionLegacy();
+    }
+
+    void shutdown() {
+        if (m_shm) {
+            __atomic_store_n(&m_shm->plugin_alive, 0u, __ATOMIC_RELEASE);
+            munmap(m_shm, sizeof(LibGlassShm));
+            m_shm = nullptr;
+        }
+        if (m_fd >= 0) {
+            close(m_fd);
+            m_fd = -1;
+        }
+
+        if (m_orionShm) {
+            __atomic_store_n(&m_orionShm->plugin_alive, 0u, __ATOMIC_RELEASE);
+            munmap(m_orionShm, sizeof(OrionGlassShm));
+            m_orionShm = nullptr;
+        }
+        if (m_orionFd >= 0) {
+            close(m_orionFd);
+            m_orionFd = -1;
+        }
+    }
+
+    bool hasActivePid(int32_t pid) const {
+        if (!m_shm || pid <= 0) return false;
+        for (uint32_t i = 0; i < LIBGLASS_MAX_REGIONS; ++i) {
+            const auto& r = m_shm->regions[i];
+            if (__atomic_load_n(&r.pid, __ATOMIC_ACQUIRE) == pid) {
+                uint32_t flags = __atomic_load_n(&r.flags, __ATOMIC_ACQUIRE);
+                if ((flags & LIBGLASS_FLAG_ACTIVE) != 0u)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    void collectNativeRegions(int32_t pid, float winW, float winH,
+                              std::vector<LibGlassRegion>& out) const {
+        out.clear();
+        if (!m_shm || pid <= 0) return;
+
+        for (uint32_t i = 0; i < LIBGLASS_MAX_REGIONS; ++i) {
+            const LibGlassRegion* src = &m_shm->regions[i];
+            if (__atomic_load_n(&src->pid, __ATOMIC_ACQUIRE) != pid)
+                continue;
+
+            // Lock-free seqlock snapshot (up to 4 retries)
+            LibGlassRegion snap{};
+            bool           ok = false;
+            for (int attempt = 0; attempt < 4; ++attempt) {
+                uint32_t s1 = __atomic_load_n(&src->seq, __ATOMIC_ACQUIRE);
+                if ((s1 & 1u) != 0u) continue;
+                std::memcpy(&snap, src, sizeof(LibGlassRegion));
+                std::atomic_thread_fence(std::memory_order_acquire);
+                uint32_t s2 = __atomic_load_n(&src->seq, __ATOMIC_ACQUIRE);
+                if (s1 == s2) {
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok || snap.pid != pid) continue;
+            if ((snap.flags & LIBGLASS_FLAG_ACTIVE) == 0u) continue;
+            if (snap.opacity <= 0.001f || snap.w <= 1.0f || snap.h <= 1.0f) continue;
+
+            // Optional window-size filter (0 = match any window of this PID)
+            if (snap.win_w > 1.0f && snap.win_h > 1.0f) {
+                float dw = std::fabs(snap.win_w - winW);
+                float dh = std::fabs(snap.win_h - winH);
+                if (dw > 24.0f || dh > 24.0f) continue;
+            }
+
+            out.push_back(snap);
+        }
+    }
+
+    bool findOrionLegacySlot(int32_t pid, float winW, float winH, OrionGlassSlot& out) const {
+        if (!m_orionShm || pid <= 0) return false;
+        bool  found     = false;
+        float bestScore = 1e9f;
+        for (size_t i = 0; i < ORION_GLASS_SLOTS; ++i) {
+            OrionGlassSlot s = m_orionShm->slots[i];
+            if (s.pid != pid || s.w <= 1.0f || s.h <= 1.0f) continue;
+            float dw    = std::fabs(s.win_w - winW);
+            float dh    = std::fabs(s.win_h - winH);
+            float score = dw + dh;
+            if (score < bestScore && dw <= 24.0f && dh <= 24.0f) {
+                bestScore = score;
+                out       = s;
+                found     = true;
+            }
+        }
+        return found;
+    }
+
+  private:
+    void initNative() {
+        char name[64];
+        libglass_shm_name(name, sizeof(name));
+
+        m_fd = shm_open(name, O_RDWR | O_CREAT, 0600);
+        if (m_fd < 0) return;
+        if (ftruncate(m_fd, static_cast<off_t>(sizeof(LibGlassShm))) != 0) {
+            close(m_fd);
+            m_fd = -1;
+            return;
+        }
+        void* ptr = mmap(nullptr, sizeof(LibGlassShm), PROT_READ | PROT_WRITE, MAP_SHARED, m_fd, 0);
+        if (ptr == MAP_FAILED) {
+            close(m_fd);
+            m_fd = -1;
+            return;
+        }
+        m_shm = static_cast<LibGlassShm*>(ptr);
+        if (m_shm->magic != LIBGLASS_MAGIC || m_shm->version != LIBGLASS_VERSION) {
+            std::memset(m_shm, 0, sizeof(LibGlassShm));
+            m_shm->region_count = LIBGLASS_MAX_REGIONS;
+            __atomic_store_n(&m_shm->version, LIBGLASS_VERSION, __ATOMIC_RELEASE);
+            __atomic_store_n(&m_shm->magic, LIBGLASS_MAGIC, __ATOMIC_RELEASE);
+        }
+        m_shm->protocol_caps = LIBGLASS_CAP_UNIFORM_BLUR
+                             | LIBGLASS_CAP_PER_CORNER_SDF
+                             | LIBGLASS_CAP_MULTI_REGION
+                             | LIBGLASS_CAP_WORKSPACE_SYNC;
+        __atomic_store_n(&m_shm->plugin_alive, 1u, __ATOMIC_RELEASE);
+    }
+
+    void initOrionLegacy() {
+        std::string name = "/orion-glass-" + std::to_string(geteuid());
+        m_orionFd        = shm_open(name.c_str(), O_RDWR | O_CREAT, 0600);
+        if (m_orionFd < 0) return;
+        if (ftruncate(m_orionFd, static_cast<off_t>(sizeof(OrionGlassShm))) != 0) {
+            close(m_orionFd);
+            m_orionFd = -1;
+            return;
+        }
+        void* ptr = mmap(nullptr, sizeof(OrionGlassShm), PROT_READ | PROT_WRITE, MAP_SHARED, m_orionFd, 0);
+        if (ptr == MAP_FAILED) {
+            close(m_orionFd);
+            m_orionFd = -1;
+            return;
+        }
+        m_orionShm = static_cast<OrionGlassShm*>(ptr);
+        if (m_orionShm->magic != ORION_GLASS_MAGIC || m_orionShm->version != ORION_GLASS_VERSION) {
+            std::memset(m_orionShm, 0, sizeof(OrionGlassShm));
+            m_orionShm->magic   = ORION_GLASS_MAGIC;
+            m_orionShm->version = ORION_GLASS_VERSION;
+        }
+        __atomic_store_n(&m_orionShm->plugin_alive, 1u, __ATOMIC_RELEASE);
+    }
+
+    int            m_fd       = -1;
+    LibGlassShm*   m_shm      = nullptr;
+    int            m_orionFd  = -1;
+    OrionGlassShm* m_orionShm = nullptr;
+};
+
+static CGlassShmHost g_shm;
+
+// -----------------------------------------------------------------------------
+// GLES 3.00 Shaders — Unified Uniform Optical Liquid Glass Engine
+// -----------------------------------------------------------------------------
+static const char* FULLSCREEN_VERT = R"(#version 300 es
+out vec2 v_uv;
+void main() {
+    float x = float((gl_VertexID << 1) & 2);
+    float y = float(gl_VertexID & 2);
+    gl_Position = vec4(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+    v_uv = vec2(x, y);
+}
+)";
+
+static const char* BLUR_FRAG = R"(#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_tex;
+uniform vec2 u_uv_origin;
+uniform vec2 u_uv_size;
+uniform vec2 u_uv_min;
+uniform vec2 u_uv_max;
+uniform vec2 u_dir_texel;
+uniform float u_sigma;
+uniform float u_radius;
+
+void main() {
+    int r = int(u_radius);
+    float inv_2s2 = 0.5 / max(u_sigma * u_sigma, 0.01);
+    vec2 base_uv = u_uv_origin + v_uv * u_uv_size;
+    vec4 sum = texture(u_tex, clamp(base_uv, u_uv_min, u_uv_max));
+    float wsum = 1.0;
+    for (int i = 1; i <= 32; ++i) {
+        if (i > r) break;
+        float fi = float(i);
+        float w = exp(-(fi * fi) * inv_2s2);
+        vec2 off = u_dir_texel * fi;
+        sum += (texture(u_tex, clamp(base_uv + off, u_uv_min, u_uv_max))
+              + texture(u_tex, clamp(base_uv - off, u_uv_min, u_uv_max))) * w;
+        wsum += 2.0 * w;
+    }
+    fragColor = sum / wsum;
+}
+)";
+
+static const char* GLASS_FRAG = R"(#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_blur_tex;
+uniform vec2 u_buf_scale;      // (visW / allocW, visH / allocH)
+uniform vec2 u_canvas_size;    // visible capture size in logical px
+uniform vec2 u_glass_pos;      // glass top-left in visible canvas (logical px)
+uniform vec2 u_glass_size;     // glass width, height (logical px)
+uniform vec4 u_radii;          // per-corner radii [tl, tr, br, bl] (logical px)
+uniform float u_shape_n;       // <=2.02 circular capsule, >2.02 Apple continuous corner
+uniform float u_opacity;       // [0..1]
+uniform float u_scale;         // [0.5..1.5]
+uniform float u_dpi_scale;     // HiDPI factor
+uniform float u_is_light;      // 0.0 dark crystal, 1.0 light frost
+uniform vec4 u_tint;           // rgba glass tint
+uniform vec4 u_optics;         // x=bevel_w, y=refract_px, z=shadow_strength, w=spec_power
+uniform vec4 u_optics2;        // x=adaptive_max, y=saturation, z=mag_factor, w=rim_enabled (0/1)
+
+float sd_shape_4(vec2 p, vec2 half_size, vec4 radii_in, float n) {
+    float r_top = (p.x < 0.0) ? radii_in.x : radii_in.y;
+    float r_bot = (p.x < 0.0) ? radii_in.w : radii_in.z;
+    float r = clamp((p.y < 0.0) ? r_top : r_bot, 0.0, min(half_size.x, half_size.y));
+
+    if (r <= 0.5) {
+        vec2 q = abs(p) - half_size;
+        return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0);
+    }
+    if (n <= 2.02) {
+        vec2 q = abs(p) - (half_size - vec2(r));
+        if (q.x <= 0.0 || q.y <= 0.0) {
+            return max(q.x, q.y) - r;
+        }
+        return length(q) - r;
+    }
+    // Exact Apple Core Animation continuous corner SDF (matches macOS / Rune)
+    const float CONTINUOUS_K = 1.52866483;
+    float e = min(CONTINUOUS_K * r, min(half_size.x, half_size.y));
+    vec2 q = half_size - abs(p);
+    vec2 v = vec2(e) - q;
+    if (v.x <= 0.0 || v.y <= 0.0) {
+        return max(-q.x, -q.y);
+    }
+    float u = atan(v.y, v.x) * (4.0 / 3.14159265) - 1.0;
+    float u2 = u * u;
+    return length(v) - e * (1.14602295 + u2 * (-0.37573161 + u2 * (0.30796609 - 0.07724354 * u2)));
+}
+
+vec2 shape_normal_4(vec2 p, vec2 half_size, vec4 radii, float n) {
+    float e = 0.5;
+    float dx = sd_shape_4(p + vec2(e, 0.0), half_size, radii, n)
+             - sd_shape_4(p - vec2(e, 0.0), half_size, radii, n);
+    float dy = sd_shape_4(p + vec2(0.0, e), half_size, radii, n)
+             - sd_shape_4(p - vec2(0.0, e), half_size, radii, n);
+    vec2 g = vec2(dx, dy);
+    float len = length(g);
+    if (len < 0.0001) return vec2(0.0, -1.0);
+    return g / len;
+}
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+vec3 saturate_color(vec3 c, float amount) {
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    return mix(vec3(luma), c, amount);
+}
+
+void main() {
+    if (u_opacity <= 0.001) {
+        discard;
+    }
+
+    vec2 px        = v_uv * u_canvas_size;
+    vec2 center    = u_glass_pos + u_glass_size * 0.5;
+    vec2 half_size = u_glass_size * 0.5 * u_scale;
+    vec4 radii     = u_radii * u_scale;
+    vec2 rel       = px - center;
+
+    float d  = sd_shape_4(rel, half_size, radii, u_shape_n);
+    float aa = max(0.75 / max(u_dpi_scale, 1.0), 0.35);
+
+    // 1. Optional subtle floating ambient + tight contact shadow (canvas-edge faded)
+    float shadow_alpha = 0.0;
+    if (u_optics.z > 0.001) {
+        vec2 shadow_rel_wide = rel - vec2(0.0, 9.5);
+        float d_wide  = sd_shape_4(shadow_rel_wide, half_size * 0.985, radii, u_shape_n);
+        float sh_wide = exp(-max(d_wide, 0.0) * 0.085) * 0.22 * smoothstep(-3.0, 2.0, d);
+
+        vec2 shadow_rel_tight = rel - vec2(0.0, 2.5);
+        float d_tight  = sd_shape_4(shadow_rel_tight, half_size * 0.996, radii, u_shape_n);
+        float sh_tight = exp(-max(d_tight, 0.0) * 0.25) * 0.14 * smoothstep(-1.0, 1.0, d);
+
+        float canvas_edge = min(min(px.x, u_canvas_size.x - px.x),
+                                min(px.y, u_canvas_size.y - px.y));
+        float edge_fade = smoothstep(0.0, 16.0, canvas_edge);
+        shadow_alpha = clamp((sh_wide + sh_tight) * u_opacity * u_optics.z * edge_fade, 0.0, 0.34);
+    }
+
+    float body_cov = 1.0 - smoothstep(-aa, aa, d);
+    if (body_cov <= 0.0005) {
+        if (shadow_alpha <= 0.001) discard;
+        fragColor = vec4(0.0, 0.0, 0.0, shadow_alpha);
+        return;
+    }
+
+    // 2. Seamless Uniform Gaussian Optical Frost + Smooth C^2 Edge Refraction
+    // Single uniform Gaussian blur across 100% of the glass face (zero interior
+    // blur-cutoff seam!), with smooth curved-lip Snell refraction at the bevel.
+    float edge_dist = max(-d, 0.0);
+    float bevel_w   = min(u_optics.x, min(half_size.x, half_size.y) * 0.45);
+    vec2 n2         = shape_normal_4(rel, half_size, radii, u_shape_n);
+
+    float u          = clamp(edge_dist / max(bevel_w, 1.0), 0.0, 1.0);
+    float rim_inv    = 1.0 - u;
+    float rim_smooth = rim_inv * rim_inv * (3.0 - 2.0 * rim_inv);
+
+    float dome_z = sqrt(max(1.0 - rim_smooth * rim_smooth, 0.20));
+    float slope  = (rim_smooth / dome_z) * 0.40;
+    vec3 N3      = normalize(vec3(n2 * slope, 1.0));
+
+    vec3 incident = vec3(0.0, 0.0, -1.0);
+    vec3 refr_r   = refract(incident, N3, 1.0 / 1.485);
+    vec3 refr_g   = refract(incident, N3, 1.0 / 1.500);
+    vec3 refr_b   = refract(incident, N3, 1.0 / 1.515);
+
+    float thickness = u_optics.y;
+    vec2 mag_shift  = -rel * u_optics2.z;
+    vec2 shift_r    = (refr_r.xy / max(-refr_r.z, 0.45)) * thickness + mag_shift;
+    vec2 shift_g    = (refr_g.xy / max(-refr_g.z, 0.45)) * thickness + mag_shift;
+    vec2 shift_b    = (refr_b.xy / max(-refr_b.z, 0.45)) * thickness + mag_shift;
+
+    vec2 inv_size = 1.0 / max(u_canvas_size, vec2(1.0));
+    vec2 uv_r = clamp(v_uv + shift_r * inv_size, vec2(0.002), vec2(0.998)) * u_buf_scale;
+    vec2 uv_g = clamp(v_uv + shift_g * inv_size, vec2(0.002), vec2(0.998)) * u_buf_scale;
+    vec2 uv_b = clamp(v_uv + shift_b * inv_size, vec2(0.002), vec2(0.998)) * u_buf_scale;
+
+    vec3 refracted = vec3(
+        texture(u_blur_tex, uv_r).r,
+        texture(u_blur_tex, uv_g).g,
+        texture(u_blur_tex, uv_b).b
+    );
+    refracted = saturate_color(refracted, u_optics2.y);
+
+    // 3. Uniform Smoked Crystal Absorption + Adaptive Bright-Backdrop Guard
+    bool is_l       = u_is_light > 0.5;
+    float bg_luma   = dot(refracted, vec3(0.2126, 0.7152, 0.0722));
+    float adaptive  = is_l
+        ? smoothstep(0.45, 0.05, bg_luma) * u_optics2.x
+        : smoothstep(0.50, 0.92, bg_luma) * u_optics2.x;
+    float tint_a    = clamp(u_tint.a + adaptive, 0.0, 0.80);
+    vec3 col        = mix(refracted, u_tint.rgb, tint_a);
+
+    // 4. Crisp 360-Degree Liquid Glass Hairline Rim (defined on OLED black, damped on white)
+    if (u_optics2.w > 0.5 && u_optics.w > 0.001) {
+        vec2 light_tl = normalize(vec2(-0.55, -0.835));
+        vec2 light_br = normalize(vec2(0.55, 0.835));
+        float spec_tl = pow(max(dot(n2, light_tl), 0.0), 2.1);
+        float spec_br = pow(max(dot(n2, light_br), 0.0), 2.3);
+
+        float rim_line    = smoothstep(1.25, 0.0, edge_dist);
+        float bright_damp = 1.0 - smoothstep(0.60, 0.96, bg_luma) * 0.30;
+        float spec_power  = u_optics.w * bright_damp;
+
+        float key_rim   = rim_line * (0.30 + 0.70 * spec_tl + 0.36 * spec_br) * spec_power;
+        float inner_lip = smoothstep(2.0, 0.35, edge_dist) * (1.0 - rim_line * 0.65);
+        vec3 lip_lift   = refracted * 0.08 * bright_damp
+                        * inner_lip * (0.22 + 0.38 * spec_tl + 0.20 * spec_br);
+
+        col += vec3(1.0) * key_rim + lip_lift;
+    }
+
+    float grain = (hash12(px * max(u_dpi_scale, 1.0)) - 0.5) * 0.004;
+    col = clamp(col + vec3(grain), vec3(0.0), vec3(1.0));
+
+    float body_a  = body_cov * u_opacity;
+    vec3 out_rgb  = col * body_a;
+    float out_a   = body_a + shadow_alpha * (1.0 - body_a);
+    fragColor     = vec4(out_rgb, out_a);
+}
+)";
+
+// -----------------------------------------------------------------------------
+// Grow-Only Shared GPU Pipeline (zero per-frame texture reallocations!)
+// -----------------------------------------------------------------------------
+struct SGlassGL {
+    bool   ready     = false;
+    bool   failed    = false;
+    GLuint vao       = 0;
+    GLuint blurProg  = 0;
+    GLuint glassProg = 0;
+
+    int    allocW      = 0;
+    int    allocH      = 0;
+    GLuint srcFbo      = 0, srcTex      = 0;
+    GLuint faceTmpFbo  = 0, faceTmpTex  = 0;
+    GLuint faceBlurFbo = 0, faceBlurTex = 0;
+
+    // Blur uniforms
+    GLint uBlurTex      = -1;
+    GLint uBlurUvOrigin = -1;
+    GLint uBlurUvSize   = -1;
+    GLint uBlurUvMin    = -1;
+    GLint uBlurUvMax    = -1;
+    GLint uBlurDir      = -1;
+    GLint uBlurSigma    = -1;
+    GLint uBlurRadius   = -1;
+
+    // Glass uniforms
+    GLint uGlassBlurTex    = -1;
+    GLint uGlassBufScale   = -1;
+    GLint uGlassCanvasSize = -1;
+    GLint uGlassPos        = -1;
+    GLint uGlassSize       = -1;
+    GLint uGlassRadii      = -1;
+    GLint uGlassShapeN     = -1;
+    GLint uGlassOpacity    = -1;
+    GLint uGlassScale      = -1;
+    GLint uGlassDpiScale   = -1;
+    GLint uGlassIsLight    = -1;
+    GLint uGlassTint       = -1;
+    GLint uGlassOptics     = -1;
+    GLint uGlassOptics2    = -1;
+
+    static GLuint compileShader(GLenum type, const char* src) {
+        GLuint sh = glCreateShader(type);
+        glShaderSource(sh, 1, &src, nullptr);
+        glCompileShader(sh);
+        GLint ok = 0;
+        glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            glDeleteShader(sh);
+            return 0;
+        }
+        return sh;
+    }
+
+    static GLuint linkProgram(const char* vsrc, const char* fsrc) {
+        GLuint vs = compileShader(GL_VERTEX_SHADER, vsrc);
+        if (!vs) return 0;
+        GLuint fs = compileShader(GL_FRAGMENT_SHADER, fsrc);
+        if (!fs) {
+            glDeleteShader(vs);
+            return 0;
+        }
+        GLuint prog = glCreateProgram();
+        glAttachShader(prog, vs);
+        glAttachShader(prog, fs);
+        glLinkProgram(prog);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        GLint ok = 0;
+        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            glDeleteProgram(prog);
+            return 0;
+        }
+        return prog;
+    }
+
+    bool ensureInit() {
+        if (ready) return true;
+        if (failed) return false;
+
+        glGenVertexArrays(1, &vao);
+        blurProg  = linkProgram(FULLSCREEN_VERT, BLUR_FRAG);
+        glassProg = linkProgram(FULLSCREEN_VERT, GLASS_FRAG);
+        if (!vao || !blurProg || !glassProg) {
+            destroy();
+            failed = true;
+            return false;
+        }
+
+        uBlurTex      = glGetUniformLocation(blurProg, "u_tex");
+        uBlurUvOrigin = glGetUniformLocation(blurProg, "u_uv_origin");
+        uBlurUvSize   = glGetUniformLocation(blurProg, "u_uv_size");
+        uBlurUvMin    = glGetUniformLocation(blurProg, "u_uv_min");
+        uBlurUvMax    = glGetUniformLocation(blurProg, "u_uv_max");
+        uBlurDir      = glGetUniformLocation(blurProg, "u_dir_texel");
+        uBlurSigma    = glGetUniformLocation(blurProg, "u_sigma");
+        uBlurRadius   = glGetUniformLocation(blurProg, "u_radius");
+
+        uGlassBlurTex    = glGetUniformLocation(glassProg, "u_blur_tex");
+        uGlassBufScale   = glGetUniformLocation(glassProg, "u_buf_scale");
+        uGlassCanvasSize = glGetUniformLocation(glassProg, "u_canvas_size");
+        uGlassPos        = glGetUniformLocation(glassProg, "u_glass_pos");
+        uGlassSize       = glGetUniformLocation(glassProg, "u_glass_size");
+        uGlassRadii      = glGetUniformLocation(glassProg, "u_radii");
+        uGlassShapeN     = glGetUniformLocation(glassProg, "u_shape_n");
+        uGlassOpacity    = glGetUniformLocation(glassProg, "u_opacity");
+        uGlassScale      = glGetUniformLocation(glassProg, "u_scale");
+        uGlassDpiScale   = glGetUniformLocation(glassProg, "u_dpi_scale");
+        uGlassIsLight    = glGetUniformLocation(glassProg, "u_is_light");
+        uGlassTint       = glGetUniformLocation(glassProg, "u_tint");
+        uGlassOptics     = glGetUniformLocation(glassProg, "u_optics");
+        uGlassOptics2    = glGetUniformLocation(glassProg, "u_optics2");
+
+        ready = true;
+        return true;
+    }
+
+    static bool allocFboTex(GLuint& fbo, GLuint& tex, int w, int h) {
+        if (!tex) glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        if (!fbo) glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    }
+
+    bool ensureTargets(int w, int h) {
+        if (w <= 0 || h <= 0) return false;
+        if (w <= allocW && h <= allocH && faceBlurTex) return true;
+        int newW = std::max(w, allocW);
+        int newH = std::max(h, allocH);
+        bool ok  = allocFboTex(srcFbo, srcTex, newW, newH)
+                && allocFboTex(faceTmpFbo, faceTmpTex, newW, newH)
+                && allocFboTex(faceBlurFbo, faceBlurTex, newW, newH);
+        if (ok) {
+            allocW = newW;
+            allocH = newH;
+        }
+        return ok;
+    }
+
+    void destroy() {
+        auto delFbo = [](GLuint& f) { if (f) { glDeleteFramebuffers(1, &f); f = 0; } };
+        auto delTex = [](GLuint& t) { if (t) { glDeleteTextures(1, &t); t = 0; } };
+        delFbo(srcFbo);      delTex(srcTex);
+        delFbo(faceTmpFbo);  delTex(faceTmpTex);
+        delFbo(faceBlurFbo); delTex(faceBlurTex);
+        if (blurProg)  { glDeleteProgram(blurProg);  blurProg  = 0; }
+        if (glassProg) { glDeleteProgram(glassProg); glassProg = 0; }
+        if (vao)       { glDeleteVertexArrays(1, &vao); vao    = 0; }
+        allocW = allocH = 0;
+        ready = false;
+    }
+};
+
+static SGlassGL g_gl;
+
+// -----------------------------------------------------------------------------
+// Saved OpenGL State Guard (leaves Hyprland's GL state cache 100% untouched!)
+// -----------------------------------------------------------------------------
+struct SGLStateGuard {
+    GLint     drawFbo = 0, readFbo = 0;
+    GLint     viewport[4]   = {};
+    GLint     scissorBox[4] = {};
+    GLboolean scissorOn     = GL_FALSE;
+    GLboolean blendOn       = GL_FALSE;
+    GLboolean stencilOn     = GL_FALSE;
+    GLboolean cullOn        = GL_FALSE;
+    GLboolean depthOn       = GL_FALSE;
+    GLboolean colorMask[4]  = {};
+    GLint     blendEqRgb = 0, blendEqA = 0;
+    GLint     blendSrcRgb = 0, blendDstRgb = 0, blendSrcA = 0, blendDstA = 0;
+    GLint     program = 0, vao = 0, activeTex = 0, tex0 = 0;
+
+    SGLStateGuard() {
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
+        glGetIntegerv(GL_VIEWPORT, viewport);
+        glGetIntegerv(GL_SCISSOR_BOX, scissorBox);
+        scissorOn = glIsEnabled(GL_SCISSOR_TEST);
+        blendOn   = glIsEnabled(GL_BLEND);
+        stencilOn = glIsEnabled(GL_STENCIL_TEST);
+        cullOn    = glIsEnabled(GL_CULL_FACE);
+        depthOn   = glIsEnabled(GL_DEPTH_TEST);
+        glGetBooleanv(GL_COLOR_WRITEMASK, colorMask);
+        glGetIntegerv(GL_BLEND_EQUATION_RGB, &blendEqRgb);
+        glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &blendEqA);
+        glGetIntegerv(GL_BLEND_SRC_RGB, &blendSrcRgb);
+        glGetIntegerv(GL_BLEND_DST_RGB, &blendDstRgb);
+        glGetIntegerv(GL_BLEND_SRC_ALPHA, &blendSrcA);
+        glGetIntegerv(GL_BLEND_DST_ALPHA, &blendDstA);
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &activeTex);
+        glActiveTexture(GL_TEXTURE0);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex0);
+    }
+
+    ~SGLStateGuard() {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(drawFbo));
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(readFbo));
+        glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+        glScissor(scissorBox[0], scissorBox[1], scissorBox[2], scissorBox[3]);
+        if (scissorOn) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+        if (blendOn)   glEnable(GL_BLEND);        else glDisable(GL_BLEND);
+        if (stencilOn) glEnable(GL_STENCIL_TEST); else glDisable(GL_STENCIL_TEST);
+        if (cullOn)    glEnable(GL_CULL_FACE);    else glDisable(GL_CULL_FACE);
+        if (depthOn)   glEnable(GL_DEPTH_TEST);   else glDisable(GL_DEPTH_TEST);
+        glColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
+        glBlendEquationSeparate(static_cast<GLenum>(blendEqRgb), static_cast<GLenum>(blendEqA));
+        glBlendFuncSeparate(blendSrcRgb, blendDstRgb, blendSrcA, blendDstA);
+        glUseProgram(static_cast<GLuint>(program));
+        glBindVertexArray(static_cast<GLuint>(vao));
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(tex0));
+        glActiveTexture(static_cast<GLenum>(activeTex));
+    }
+};
+
+// -----------------------------------------------------------------------------
+// Unified Glass Draw Specification & Render Pass Element
+// -----------------------------------------------------------------------------
+struct SGlassDrawSpec {
+    CBox  monLocalCanvas = {};
+    float monScale       = 1.0f;
+    float glassX         = 0.0f;
+    float glassY         = 0.0f;
+    float glassW         = 0.0f;
+    float glassH         = 0.0f;
+    float radii[4]       = {16.0f, 16.0f, 16.0f, 16.0f};
+    float shapeN         = 2.32f;
+    float opacity        = 1.0f;
+    float scale          = 1.0f;
+    float isLight        = 0.0f;
+    float tint[4]        = {0.0f, 0.0f, 0.0f, 0.44f};
+    float blurSigma      = 6.0f;
+    float bevelW         = 14.0f;
+    float refractPx      = 11.5f;
+    float shadowStrength = 0.0f;
+    float specPower      = 0.42f;
+    float adaptiveMax    = 0.24f;
+    float saturation     = 1.18f;
+    float magFactor      = 0.0f;
+    float rimEnabled     = 1.0f;
+};
+
+class CLibGlassPassElement : public IPassElement {
+  public:
+    explicit CLibGlassPassElement(const SGlassDrawSpec& spec) : m_spec(spec) {}
+
+    bool needsLiveBlur() override { return false; }
+    bool needsPrecomputeBlur() override { return false; }
+    bool undiscardable() override { return true; }
+    bool disableSimplification() override { return true; }
+    const char* passName() override { return "CLibGlassPassElement"; }
+    ePassElementType type() override { return EK_CUSTOM; }
+
+    std::optional<CBox> boundingBox() override {
+        return m_spec.monLocalCanvas;
+    }
+
+    std::vector<UP<IPassElement>> draw() override {
+        if (g_unloading.load(std::memory_order_acquire))
+            return {};
+        if (!g_pHyprRenderer || g_pHyprRenderer->type() != Render::IHyprRenderer::RT_GL)
+            return {};
+        if (m_spec.opacity <= 0.001f || m_spec.glassW <= 1.0f || m_spec.glassH <= 1.0f)
+            return {};
+
+        auto fb = g_pHyprRenderer->m_renderData.currentFB;
+        if (!fb)
+            return {};
+        auto* glfb = dynamic_cast<Render::GL::CGLFramebuffer*>(fb.get());
+        if (!glfb)
+            return {};
+
+        int fbW = static_cast<int>(std::lround(fb->m_size.x));
+        int fbH = static_cast<int>(std::lround(fb->m_size.y));
+        if (fbW <= 0 || fbH <= 0)
+            return {};
+
+        float scale = std::max(m_spec.monScale, 1.0f);
+        int rx0     = static_cast<int>(std::lround(m_spec.monLocalCanvas.x * scale));
+        int ry0     = static_cast<int>(std::lround(m_spec.monLocalCanvas.y * scale));
+        int capW    = static_cast<int>(std::lround(m_spec.monLocalCanvas.width * scale));
+        int capH    = static_cast<int>(std::lround(m_spec.monLocalCanvas.height * scale));
+        if (capW <= 4 || capH <= 4)
+            return {};
+
+        int visRx0 = std::clamp(rx0, 0, fbW);
+        int visRy0 = std::clamp(ry0, 0, fbH);
+        int visRx1 = std::clamp(rx0 + capW, 0, fbW);
+        int visRy1 = std::clamp(ry0 + capH, 0, fbH);
+        int visW   = visRx1 - visRx0;
+        int visH   = visRy1 - visRy0;
+        if (visW <= 4 || visH <= 4)
+            return {};
+
+        float adjGlassX  = m_spec.glassX - static_cast<float>(visRx0 - rx0) / scale;
+        float adjGlassY  = m_spec.glassY - static_cast<float>(visRy0 - ry0) / scale;
+        float visCanvasW = static_cast<float>(visW) / scale;
+        float visCanvasH = static_cast<float>(visH) / scale;
+
+        SGLStateGuard stateGuard;
+
+        if (!g_gl.ensureInit() || !g_gl.ensureTargets(visW, visH))
+            return {};
+
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_BLEND);
+        glDisable(GL_STENCIL_TEST);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_DEPTH_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glBlendEquation(GL_FUNC_ADD);
+        glBindVertexArray(g_gl.vao);
+
+        GLuint sourceTex = 0;
+        float  srcUvOx = 0.0f, srcUvOy = 0.0f;
+        float  srcUvSx = 1.0f, srcUvSy = 1.0f;
+        float  srcUvMinX = 0.001f, srcUvMinY = 0.001f;
+        float  srcUvMaxX = 0.999f, srcUvMaxY = 0.999f;
+        float  srcInvW   = 1.0f / static_cast<float>(g_gl.allocW);
+        float  srcInvH   = 1.0f / static_cast<float>(g_gl.allocH);
+
+        auto fbTex = fb->getTexture();
+        if (fbTex && fbTex->m_texID != 0) {
+            sourceTex = fbTex->m_texID;
+            srcUvOx   = static_cast<float>(visRx0) / static_cast<float>(fbW);
+            srcUvOy   = static_cast<float>(visRy0) / static_cast<float>(fbH);
+            srcUvSx   = static_cast<float>(visW) / static_cast<float>(fbW);
+            srcUvSy   = static_cast<float>(visH) / static_cast<float>(fbH);
+            srcInvW   = 1.0f / static_cast<float>(fbW);
+            srcInvH   = 1.0f / static_cast<float>(fbH);
+            srcUvMinX = 0.5f * srcInvW;
+            srcUvMinY = 0.5f * srcInvH;
+            srcUvMaxX = 1.0f - 0.5f * srcInvW;
+            srcUvMaxY = 1.0f - 0.5f * srcInvH;
+        } else {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, glfb->getFBID());
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_gl.srcFbo);
+            glBlitFramebuffer(visRx0, visRy0, visRx1, visRy1,
+                              0, 0, visW, visH,
+                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            sourceTex = g_gl.srcTex;
+            srcUvOx   = 0.0f;
+            srcUvOy   = 0.0f;
+            srcUvSx   = static_cast<float>(visW) / static_cast<float>(g_gl.allocW);
+            srcUvSy   = static_cast<float>(visH) / static_cast<float>(g_gl.allocH);
+            srcUvMinX = 0.5f * srcInvW;
+            srcUvMinY = 0.5f * srcInvH;
+            srcUvMaxX = (static_cast<float>(visW) - 0.5f) * srcInvW;
+            srcUvMaxY = (static_cast<float>(visH) - 0.5f) * srcInvH;
+        }
+
+        // Tightly scissor blur pass around the glass body (+ margin for refraction)
+        float margin = std::max(m_spec.blurSigma * 3.0f, 36.0f);
+        int sx0 = std::clamp(static_cast<int>(std::floor((adjGlassX - margin) * scale)), 0, visW);
+        int sy0 = std::clamp(static_cast<int>(std::floor((adjGlassY - margin) * scale)), 0, visH);
+        int sx1 = std::clamp(static_cast<int>(std::ceil((adjGlassX + m_spec.glassW + margin) * scale)), 0, visW);
+        int sy1 = std::clamp(static_cast<int>(std::ceil((adjGlassY + m_spec.glassH + margin) * scale)), 0, visH);
+
+        glViewport(0, 0, visW, visH);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(sx0, sy0, std::max(sx1 - sx0, 1), std::max(sy1 - sy0, 1));
+
+        glUseProgram(g_gl.blurProg);
+        glUniform1i(g_gl.uBlurTex, 0);
+        glActiveTexture(GL_TEXTURE0);
+
+        float faceSigma  = std::max(m_spec.blurSigma, 0.5f) * scale;
+        float faceRadius = std::clamp(std::ceil(faceSigma * 2.4f), 4.0f, 32.0f);
+
+        float bufScaleX = static_cast<float>(visW) / static_cast<float>(g_gl.allocW);
+        float bufScaleY = static_cast<float>(visH) / static_cast<float>(g_gl.allocH);
+        float invAllocH = 1.0f / static_cast<float>(g_gl.allocH);
+        float bufMinX   = 0.5f / static_cast<float>(g_gl.allocW);
+        float bufMinY   = 0.5f / static_cast<float>(g_gl.allocH);
+        float bufMaxX   = (static_cast<float>(visW) - 0.5f) / static_cast<float>(g_gl.allocW);
+        float bufMaxY   = (static_cast<float>(visH) - 0.5f) / static_cast<float>(g_gl.allocH);
+
+        auto runBlur = [&](GLuint dstFbo, GLuint inTex,
+                           float ox, float oy, float sx, float sy,
+                           float minX, float minY, float maxX, float maxY,
+                           float dx, float dy, float sigma, float radius) {
+            glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
+            glBindTexture(GL_TEXTURE_2D, inTex);
+            glUniform2f(g_gl.uBlurUvOrigin, ox, oy);
+            glUniform2f(g_gl.uBlurUvSize, sx, sy);
+            glUniform2f(g_gl.uBlurUvMin, minX, minY);
+            glUniform2f(g_gl.uBlurUvMax, maxX, maxY);
+            glUniform2f(g_gl.uBlurDir, dx, dy);
+            glUniform1f(g_gl.uBlurSigma, sigma);
+            glUniform1f(g_gl.uBlurRadius, radius);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        };
+
+        // Single uniform separable Gaussian blur (H then V)
+        runBlur(g_gl.faceTmpFbo, sourceTex,
+                srcUvOx, srcUvOy, srcUvSx, srcUvSy,
+                srcUvMinX, srcUvMinY, srcUvMaxX, srcUvMaxY,
+                srcInvW, 0.0f, faceSigma, faceRadius);
+        runBlur(g_gl.faceBlurFbo, g_gl.faceTmpTex,
+                0.0f, 0.0f, bufScaleX, bufScaleY,
+                bufMinX, bufMinY, bufMaxX, bufMaxY,
+                0.0f, invAllocH, faceSigma, faceRadius);
+
+        // Composite Liquid Glass + optional drop shadow directly into live currentFB
+        glBindFramebuffer(GL_FRAMEBUFFER, glfb->getFBID());
+        glViewport(visRx0, visRy0, visW, visH);
+        glDisable(GL_SCISSOR_TEST);
+
+        glEnable(GL_BLEND);
+        glBlendEquation(GL_FUNC_ADD);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+        glUseProgram(g_gl.glassProg);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, g_gl.faceBlurTex);
+        glUniform1i(g_gl.uGlassBlurTex, 0);
+
+        glUniform2f(g_gl.uGlassBufScale, bufScaleX, bufScaleY);
+        glUniform2f(g_gl.uGlassCanvasSize, visCanvasW, visCanvasH);
+        glUniform2f(g_gl.uGlassPos, adjGlassX, adjGlassY);
+        glUniform2f(g_gl.uGlassSize, m_spec.glassW, m_spec.glassH);
+        glUniform4f(g_gl.uGlassRadii, m_spec.radii[0], m_spec.radii[1], m_spec.radii[2], m_spec.radii[3]);
+        glUniform1f(g_gl.uGlassShapeN, m_spec.shapeN);
+        glUniform1f(g_gl.uGlassOpacity, m_spec.opacity);
+        glUniform1f(g_gl.uGlassScale, m_spec.scale);
+        glUniform1f(g_gl.uGlassDpiScale, scale);
+        glUniform1f(g_gl.uGlassIsLight, m_spec.isLight);
+        glUniform4f(g_gl.uGlassTint, m_spec.tint[0], m_spec.tint[1], m_spec.tint[2], m_spec.tint[3]);
+        glUniform4f(g_gl.uGlassOptics, m_spec.bevelW, m_spec.refractPx, m_spec.shadowStrength, m_spec.specPower);
+        glUniform4f(g_gl.uGlassOptics2, m_spec.adaptiveMax, m_spec.saturation, m_spec.magFactor, m_spec.rimEnabled);
+
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        return {};
+    }
+
+  private:
+    SGlassDrawSpec m_spec;
+};
+
+// -----------------------------------------------------------------------------
+// Window Classification & Workspace-Offset Helpers
+// -----------------------------------------------------------------------------
+enum class EBuiltinGlassRule {
+    None,
+    Foot,
+    Lyra,
+    OrionLegacy,
+};
+
+static EBuiltinGlassRule classifyBuiltinRule(PHLWINDOW pWindow) {
+    if (!pWindow) return EBuiltinGlassRule::None;
+    const auto& cls  = pWindow->m_class;
+    const auto& icls = pWindow->m_initialClass;
+
+    if (cls == "foot" || cls == "org.codeberg.dnkl.foot" || cls == "footclient"
+        || icls == "foot" || icls == "org.codeberg.dnkl.foot" || icls == "footclient")
+        return EBuiltinGlassRule::Foot;
+
+    if (cls == "lyra" || icls == "lyra")
+        return EBuiltinGlassRule::Lyra;
+
+    if (cls == "com.doublone.Orion.native" || cls == "com.doublone.Orion"
+        || icls == "com.doublone.Orion.native" || icls == "com.doublone.Orion")
+        return EBuiltinGlassRule::OrionLegacy;
+
+    return EBuiltinGlassRule::None;
+}
+
+static Vector2D windowRenderOffset(PHLWINDOW win) {
+    Vector2D off = win->m_floatingOffset;
+    if (!win->m_pinned && win->m_workspace && win->m_workspace->m_renderOffset) {
+        off += win->m_workspace->m_renderOffset->value();
+    }
+    return off;
+}
+
+static bool computeOrionLegacyWorldBox(PHLWINDOW win, CBox& outBox, bool& outIsDark) {
+    if (!win || !win->m_isMapped) return false;
+    CBox wbox = win->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+    if (wbox.width <= 4.0 || wbox.height <= 4.0) return false;
+
+    OrionGlassSlot slot{};
+    if (!g_shm.findOrionLegacySlot(static_cast<int32_t>(win->getPID()),
+                                   static_cast<float>(wbox.width),
+                                   static_cast<float>(wbox.height),
+                                   slot)) {
+        return false;
+    }
+
+    double sx = std::clamp(static_cast<double>(slot.x), 0.0, wbox.width);
+    double sy = std::clamp(static_cast<double>(slot.y), 0.0, wbox.height);
+    double sw = std::clamp(static_cast<double>(slot.w) + 2.0, 0.0, wbox.width - sx);
+    double sh = std::clamp(static_cast<double>(slot.h), 0.0, wbox.height - sy);
+    if (sw <= 1.0 || sh <= 1.0) return false;
+
+    Vector2D off = windowRenderOffset(win);
+    outBox       = {wbox.x + off.x + sx, wbox.y + off.y + sy, sw, sh};
+    outIsDark    = (slot.is_dark != 0);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Unified Window Decoration (DECORATION_LAYER_UNDER)
+// Serves: native libglass SHM regions, Orion legacy SHM, foot, and lyra!
+// -----------------------------------------------------------------------------
+class CLibGlassDeco;
+static std::vector<CLibGlassDeco*> g_decos;
+
+class CLibGlassDeco : public IHyprWindowDecoration {
+  public:
+    explicit CLibGlassDeco(PHLWINDOW pWindow)
+        : IHyprWindowDecoration(pWindow), m_pWindow(pWindow) {
+        g_decos.push_back(this);
+    }
+
+    ~CLibGlassDeco() override {
+        std::erase(g_decos, this);
+    }
+
+    SDecorationPositioningInfo getPositioningInfo() override {
+        SDecorationPositioningInfo info;
+        info.policy   = DECORATION_POSITION_ABSOLUTE;
+        info.edges    = 0;
+        info.priority = 10;
+        info.reserved = false;
+        return info;
+    }
+
+    void onPositioningReply(const SDecorationPositioningReply&) override {}
+    eDecorationType getDecorationType() override { return DECORATION_CUSTOM; }
+    eDecorationLayer getDecorationLayer() override { return DECORATION_LAYER_UNDER; }
+    uint64_t getDecorationFlags() override { return DECORATION_NON_SOLID; }
+    std::string getDisplayName() override { return "LibGlass"; }
+    void updateWindow(PHLWINDOW) override {}
+    void damageEntire() override {}
+
+    void draw(PHLMONITOR pMonitor, float const& a) override {
+        if (g_unloading.load(std::memory_order_acquire))
+            return;
+        auto win = m_pWindow.lock();
+        if (!win || !pMonitor || !win->m_isMapped || !g_pHyprRenderer)
+            return;
+
+        CBox wbox = win->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+        if (wbox.width <= 4.0 || wbox.height <= 4.0)
+            return;
+
+        Vector2D off      = windowRenderOffset(win);
+        float    winAlpha = std::clamp(a, 0.0f, 1.0f);
+        bool     isActive = Desktop::focusState() && Desktop::focusState()->isWindowActive(win);
+        float    winRad   = static_cast<float>(win->rounding());
+        bool     fullBleed = (wbox.width >= pMonitor->m_size.x - 1.0 && wbox.height >= pMonitor->m_size.y - 1.0);
+        if (winRad <= 0.5f && !fullBleed)
+            winRad = 12.0f;
+
+        // 1. Native libglass SHM regions (highest priority — any app!)
+        std::vector<LibGlassRegion> regions;
+        g_shm.collectNativeRegions(static_cast<int32_t>(win->getPID()),
+                                   static_cast<float>(wbox.width),
+                                   static_cast<float>(wbox.height),
+                                   regions);
+        if (!regions.empty()) {
+            m_lastWorldBoxes.clear();
+            for (const auto& reg : regions) {
+                float pad     = std::max(reg.canvas_pad, 0.0f);
+                bool  hasShad = ((reg.flags & LIBGLASS_FLAG_SHADOW) != 0u) && (reg.shadow_strength > 0.001f);
+                double rx     = static_cast<double>(reg.x);
+                double ry     = static_cast<double>(reg.y);
+                double rw     = static_cast<double>(reg.w);
+                double rh     = static_cast<double>(reg.h);
+
+                if ((reg.flags & LIBGLASS_FLAG_EDGE_EXPAND) != 0u) {
+                    rw = std::min(rw + 2.0, std::max(0.0, wbox.width - rx));
+                }
+
+                // Canvas box: either full window (when canvas_pad > 0 for floating HUD shadow)
+                // or tight region rect (e.g. sidebar / window panel).
+                CBox canvasWorld{};
+                float glassX = 0.0f;
+                float glassY = 0.0f;
+                if (hasShad || pad > 0.5f) {
+                    double cx0 = std::max(0.0, rx - pad);
+                    double cy0 = std::max(0.0, ry - pad);
+                    double cx1 = std::min(wbox.width, rx + rw + pad);
+                    double cy1 = std::min(wbox.height, ry + rh + pad);
+                    if (cx1 - cx0 <= 4.0 || cy1 - cy0 <= 4.0) continue;
+                    canvasWorld = {wbox.x + off.x + cx0, wbox.y + off.y + cy0, cx1 - cx0, cy1 - cy0};
+                    glassX      = static_cast<float>(rx - cx0);
+                    glassY      = static_cast<float>(ry - cy0);
+                } else {
+                    canvasWorld = {wbox.x + off.x + rx, wbox.y + off.y + ry, rw, rh};
+                    glassX      = 0.0f;
+                    glassY      = 0.0f;
+                }
+
+                m_lastWorldBoxes.push_back(canvasWorld);
+
+                SGlassDrawSpec spec;
+                spec.monLocalCanvas = {
+                    canvasWorld.x - pMonitor->m_position.x,
+                    canvasWorld.y - pMonitor->m_position.y,
+                    canvasWorld.width,
+                    canvasWorld.height,
+                };
+                spec.monScale = pMonitor->m_scale;
+                spec.glassX   = glassX;
+                spec.glassY   = glassY;
+                spec.glassW   = static_cast<float>(rw);
+                spec.glassH   = static_cast<float>(rh);
+                for (int c = 0; c < 4; ++c) {
+                    spec.radii[c] = (reg.radii[c] < 0.0f) ? (fullBleed ? 0.0f : winRad) : reg.radii[c];
+                }
+                spec.shapeN         = (reg.shape_n > 0.5f) ? reg.shape_n : 2.32f;
+                spec.opacity        = std::clamp(reg.opacity * winAlpha, 0.0f, 1.0f);
+                spec.scale          = (reg.scale > 0.01f) ? reg.scale : 1.0f;
+                spec.isLight        = ((reg.flags & LIBGLASS_FLAG_LIGHT) != 0u) ? 1.0f : 0.0f;
+                spec.tint[0]        = reg.tint[0];
+                spec.tint[1]        = reg.tint[1];
+                spec.tint[2]        = reg.tint[2];
+                spec.tint[3]        = reg.tint[3];
+                spec.blurSigma      = (reg.blur_sigma > 0.1f) ? reg.blur_sigma : 6.0f;
+                spec.bevelW         = (reg.bevel_w > 0.1f) ? reg.bevel_w : 14.0f;
+                spec.refractPx      = reg.refract_px;
+                spec.shadowStrength = hasShad ? reg.shadow_strength : 0.0f;
+                spec.specPower      = reg.spec_power;
+                if ((reg.flags & LIBGLASS_FLAG_FOCUS_RIM) != 0u && !isActive) {
+                    spec.specPower *= 0.60f;
+                }
+                spec.adaptiveMax = reg.adaptive_max;
+                spec.saturation  = (reg.saturation > 0.01f) ? reg.saturation : 1.16f;
+                spec.magFactor   = ((reg.flags & LIBGLASS_FLAG_MAGNIFY) != 0u) ? 0.008f : 0.0f;
+                spec.rimEnabled  = ((reg.flags & LIBGLASS_FLAG_NO_RIM) != 0u) ? 0.0f : 1.0f;
+
+                g_pHyprRenderer->addPassElement(makeUnique<CLibGlassPassElement>(spec));
+            }
+            return;
+        }
+
+        // 2. Built-in declarative & legacy compatibility rules
+        auto rule = classifyBuiltinRule(win);
+        if (rule == EBuiltinGlassRule::OrionLegacy) {
+            CBox sideWorld{};
+            bool isDark = true;
+            if (!computeOrionLegacyWorldBox(win, sideWorld, isDark)) {
+                m_lastWorldBoxes.clear();
+                return;
+            }
+            m_lastWorldBoxes = {sideWorld};
+
+            SGlassDrawSpec spec;
+            spec.monLocalCanvas = {
+                sideWorld.x - pMonitor->m_position.x,
+                sideWorld.y - pMonitor->m_position.y,
+                sideWorld.width,
+                sideWorld.height,
+            };
+            spec.monScale = pMonitor->m_scale;
+            spec.glassX   = 0.0f;
+            spec.glassY   = 0.0f;
+            spec.glassW   = static_cast<float>(sideWorld.width);
+            spec.glassH   = static_cast<float>(sideWorld.height);
+            // Rounded outer left corners, flush square inner divider edge
+            float r       = fullBleed ? 0.0f : winRad;
+            spec.radii[0] = r;
+            spec.radii[1] = 0.0f;
+            spec.radii[2] = 0.0f;
+            spec.radii[3] = r;
+            spec.shapeN   = 2.32f;
+            spec.opacity  = winAlpha;
+            spec.scale    = 1.0f;
+            spec.isLight  = isDark ? 0.0f : 1.0f;
+            if (isDark) {
+                spec.tint[0]     = 0.0f;
+                spec.tint[1]     = 0.0f;
+                spec.tint[2]     = 0.0f;
+                spec.tint[3]     = 0.44f;
+                spec.adaptiveMax = 0.26f;
+                spec.specPower   = 0.14f;
+            } else {
+                spec.tint[0]     = 0.96f;
+                spec.tint[1]     = 0.96f;
+                spec.tint[2]     = 0.98f;
+                spec.tint[3]     = 0.58f;
+                spec.adaptiveMax = 0.20f;
+                spec.specPower   = 0.42f;
+            }
+            spec.blurSigma      = 6.4f;
+            spec.bevelW         = 10.0f;
+            spec.refractPx      = 8.5f;
+            spec.shadowStrength = 0.0f;
+            spec.saturation     = 1.12f;
+            spec.magFactor      = 0.0f;
+            spec.rimEnabled     = 1.0f;
+
+            g_pHyprRenderer->addPassElement(makeUnique<CLibGlassPassElement>(spec));
+            return;
+        }
+
+        if (rule == EBuiltinGlassRule::Foot || rule == EBuiltinGlassRule::Lyra) {
+            CBox worldBox    = {wbox.x + off.x, wbox.y + off.y, wbox.width, wbox.height};
+            m_lastWorldBoxes = {worldBox};
+
+            SGlassDrawSpec spec;
+            spec.monLocalCanvas = {
+                worldBox.x - pMonitor->m_position.x,
+                worldBox.y - pMonitor->m_position.y,
+                worldBox.width,
+                worldBox.height,
+            };
+            spec.monScale = pMonitor->m_scale;
+            spec.glassX   = 0.0f;
+            spec.glassY   = 0.0f;
+            spec.glassW   = static_cast<float>(worldBox.width);
+            spec.glassH   = static_cast<float>(worldBox.height);
+            float r       = fullBleed ? 0.0f : winRad;
+            spec.radii[0] = spec.radii[1] = spec.radii[2] = spec.radii[3] = r;
+            spec.shapeN         = 2.32f;
+            spec.opacity        = winAlpha;
+            spec.scale          = 1.0f;
+            spec.isLight        = 0.0f;
+            spec.tint[0]        = 0.0f;
+            spec.tint[1]        = 0.0f;
+            spec.tint[2]        = 0.0f;
+            spec.shadowStrength = 0.0f;
+            spec.specPower      = isActive ? 0.44f : 0.26f;
+            spec.magFactor      = 0.0f;
+            spec.rimEnabled     = 1.0f;
+
+            if (rule == EBuiltinGlassRule::Lyra) {
+                spec.tint[3]     = 0.38f;
+                spec.blurSigma   = 7.2f;
+                spec.bevelW      = 15.0f;
+                spec.refractPx   = 13.0f;
+                spec.adaptiveMax = 0.32f;
+                spec.saturation  = 1.18f;
+            } else {
+                spec.tint[3]     = 0.50f;
+                spec.blurSigma   = 6.8f;
+                spec.bevelW      = 15.0f;
+                spec.refractPx   = 13.0f;
+                spec.adaptiveMax = 0.28f;
+                spec.saturation  = 1.16f;
+            }
+
+            g_pHyprRenderer->addPassElement(makeUnique<CLibGlassPassElement>(spec));
+            return;
+        }
+
+        m_lastWorldBoxes.clear();
+    }
+
+    PHLWINDOWREF             window() const { return m_pWindow; }
+    const std::vector<CBox>& lastWorldBoxes() const { return m_lastWorldBoxes; }
+    void                     clearLastWorldBoxes() { m_lastWorldBoxes.clear(); }
+
+  private:
+    PHLWINDOWREF      m_pWindow;
+    std::vector<CBox> m_lastWorldBoxes;
+};
+
+static bool hasDecoForWindow(PHLWINDOW pWindow) {
+    for (auto* d : g_decos) {
+        if (d->window().lock() == pWindow)
+            return true;
+    }
+    return false;
+}
+
+static void attachIfEligible(PHLWINDOW pWindow) {
+    if (!pWindow || hasDecoForWindow(pWindow))
+        return;
+
+    bool eligible = (classifyBuiltinRule(pWindow) != EBuiltinGlassRule::None)
+                 || g_shm.hasActivePid(static_cast<int32_t>(pWindow->getPID()));
+    if (!eligible)
+        return;
+
+    HyprlandAPI::addWindowDecoration(g_pHandle, pWindow, makeUnique<CLibGlassDeco>(pWindow));
+}
+
+// -----------------------------------------------------------------------------
+// Layer-Surface Overlay Rule: `omarchy-osd` (RENDER_POST_WINDOWS)
+// -----------------------------------------------------------------------------
+static void queueOsdGlassForMonitor(PHLMONITOR pMonitor) {
+    if (!pMonitor || !g_pHyprRenderer)
+        return;
+
+    for (size_t layerIdx : {size_t{3}, size_t{2}}) {
+        for (const auto& lsRef : pMonitor->m_layerSurfaceLayers[layerIdx]) {
+            auto ls = lsRef.lock();
+            if (!ls || !ls->m_mapped || ls->m_namespace != "omarchy-osd")
+                continue;
+
+            auto& fadeVar = ls->alpha().get(Desktop::View::LS_ALPHA_FADE);
+            float alpha   = fadeVar ? std::clamp(fadeVar->value(), 0.0f, 1.0f) : 1.0f;
+            if (alpha <= 0.001f)
+                continue;
+
+            CBox box = ls->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+            if (box.width <= OSD_PAD_LEFT + OSD_PAD_RIGHT + 10.0
+                || box.height <= OSD_PAD_TOP + OSD_PAD_BOTTOM + 10.0)
+                continue;
+
+            float pillW = static_cast<float>(box.width) - OSD_PAD_LEFT - OSD_PAD_RIGHT;
+            float pillH = static_cast<float>(box.height) - OSD_PAD_TOP - OSD_PAD_BOTTOM;
+            float rad   = pillH * 0.5f;
+
+            SGlassDrawSpec spec;
+            spec.monLocalCanvas = {
+                box.x - pMonitor->m_position.x,
+                box.y - pMonitor->m_position.y,
+                box.width,
+                box.height,
+            };
+            spec.monScale       = pMonitor->m_scale;
+            spec.glassX         = OSD_PAD_LEFT;
+            spec.glassY         = OSD_PAD_TOP;
+            spec.glassW         = pillW;
+            spec.glassH         = pillH;
+            spec.radii[0]       = spec.radii[1] = spec.radii[2] = spec.radii[3] = rad;
+            spec.shapeN         = 2.0f; // Exact stadium capsule
+            spec.opacity        = alpha;
+            spec.scale          = 0.94f + 0.06f * alpha;
+            spec.isLight        = 0.0f;
+            spec.tint[0]        = 0.0f;
+            spec.tint[1]        = 0.0f;
+            spec.tint[2]        = 0.0f;
+            spec.tint[3]        = 0.30f;
+            spec.blurSigma      = 3.8f;
+            spec.bevelW         = 16.0f;
+            spec.refractPx      = 12.5f;
+            spec.shadowStrength = 1.0f;
+            spec.specPower      = 0.40f;
+            spec.adaptiveMax    = 0.26f;
+            spec.saturation     = 1.20f;
+            spec.magFactor      = 0.008f;
+            spec.rimEnabled     = 1.0f;
+
+            g_pHyprRenderer->addPassElement(makeUnique<CLibGlassPassElement>(spec));
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Event Listeners, Dynamic SHM Attachment & Damage Expansion
+// -----------------------------------------------------------------------------
+static CHyprSignalListener g_winOpenListener;
+static CHyprSignalListener g_winClassListener;
+static CHyprSignalListener g_renderPreListener;
+static CHyprSignalListener g_renderStageListener;
+
+// Force GCC to emit the inline Hyprland ABI hash symbol in .dynsym for dlsym()
+[[gnu::used]] static const char* (*const g_keepClientHashSym)() = &__hyprland_api_get_client_hash;
+
+APICALL EXPORT std::string PLUGIN_API_VERSION() {
+    return HYPRLAND_API_VERSION;
+}
+
+APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+    g_unloading.store(false, std::memory_order_release);
+    g_pHandle = handle;
+    g_shm.init();
+
+    if (Desktop::windowState()) {
+        for (const auto& w : Desktop::windowState()->windows()) {
+            attachIfEligible(w);
+        }
+    }
+
+    g_winOpenListener = Event::bus()->m_events.window.open.listen([](PHLWINDOW pWindow) {
+        attachIfEligible(pWindow);
+    });
+    g_winClassListener = Event::bus()->m_events.window.class_.listen([](PHLWINDOW pWindow) {
+        attachIfEligible(pWindow);
+    });
+
+    g_renderStageListener = Event::bus()->m_events.render.stage.listen([](eRenderStage stage) {
+        if (g_unloading.load(std::memory_order_acquire))
+            return;
+        if (stage != RENDER_POST_WINDOWS || !g_pHyprRenderer)
+            return;
+        auto pMonitor = g_pHyprRenderer->m_renderData.pMonitor.lock();
+        if (!pMonitor)
+            return;
+        queueOsdGlassForMonitor(pMonitor);
+    });
+
+    g_renderPreListener = Event::bus()->m_events.render.pre.listen([](PHLMONITOR pMonitor) {
+        if (g_unloading.load(std::memory_order_acquire) || !pMonitor || !g_pHyprRenderer)
+            return;
+
+        // Auto-attach to any mapped window whose PID dynamically activated a libglass SHM region
+        if (Desktop::windowState()) {
+            for (const auto& w : Desktop::windowState()->windows()) {
+                if (!w || !w->m_isMapped) continue;
+                if (g_shm.hasActivePid(static_cast<int32_t>(w->getPID()))) {
+                    attachIfEligible(w);
+                }
+            }
+        }
+
+        if (!pMonitor->m_damage.hasChanged())
+            return;
+
+        auto damageExpanded = [](const CBox& b, double pad) {
+            CBox exp = {b.x - pad, b.y - pad, b.width + pad * 2.0, b.height + pad * 2.0};
+            g_pHyprRenderer->damageBox(exp, true);
+        };
+
+        // 1. Expand damage around active glass windows (including workspace-sliding windows!)
+        for (auto* d : g_decos) {
+            auto win = d->window().lock();
+            if (!win || !win->m_isMapped)
+                continue;
+            if (win->m_monitor.lock() != pMonitor)
+                continue;
+            if (!win->m_pinned && win->m_workspace
+                && win->m_workspace != pMonitor->m_activeWorkspace
+                && !win->m_workspace->isVisible())
+                continue;
+
+            CBox wbox = win->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+            Vector2D off = windowRenderOffset(win);
+
+            // Native SHM regions
+            std::vector<LibGlassRegion> regions;
+            g_shm.collectNativeRegions(static_cast<int32_t>(win->getPID()),
+                                       static_cast<float>(wbox.width),
+                                       static_cast<float>(wbox.height),
+                                       regions);
+            if (!regions.empty()) {
+                for (const auto& reg : regions) {
+                    double pad = std::max(static_cast<double>(reg.canvas_pad), 28.0);
+                    CBox box   = {wbox.x + off.x + reg.x, wbox.y + off.y + reg.y, reg.w, reg.h};
+                    damageExpanded(box, pad);
+                }
+                for (const auto& prev : d->lastWorldBoxes()) {
+                    damageExpanded(prev, 24.0);
+                }
+                continue;
+            }
+
+            // Legacy Orion sidebar
+            auto rule = classifyBuiltinRule(win);
+            if (rule == EBuiltinGlassRule::OrionLegacy) {
+                CBox sideWorld{};
+                bool isDark = true;
+                if (computeOrionLegacyWorldBox(win, sideWorld, isDark)) {
+                    damageExpanded(sideWorld, 22.0);
+                    for (const auto& prev : d->lastWorldBoxes()) {
+                        if (std::fabs(prev.x - sideWorld.x) > 0.5 || std::fabs(prev.y - sideWorld.y) > 0.5) {
+                            damageExpanded(prev, 22.0);
+                        }
+                    }
+                } else if (!d->lastWorldBoxes().empty()) {
+                    for (const auto& prev : d->lastWorldBoxes()) {
+                        damageExpanded(prev, 22.0);
+                    }
+                    d->clearLastWorldBoxes();
+                }
+                continue;
+            }
+
+            // Built-in foot / lyra windows
+            if (rule == EBuiltinGlassRule::Foot || rule == EBuiltinGlassRule::Lyra) {
+                CBox cur = {wbox.x + off.x, wbox.y + off.y, wbox.width, wbox.height};
+                damageExpanded(cur, 28.0);
+                continue;
+            }
+
+            // Previously active SHM window just hid its glass regions — flush old damage cleanly
+            if (!d->lastWorldBoxes().empty()) {
+                for (const auto& prev : d->lastWorldBoxes()) {
+                    damageExpanded(prev, 24.0);
+                }
+                d->clearLastWorldBoxes();
+            }
+        }
+
+        // 2. Visible `omarchy-osd` layer-surface flyout on this monitor
+        for (size_t layerIdx : {size_t{3}, size_t{2}}) {
+            for (const auto& lsRef : pMonitor->m_layerSurfaceLayers[layerIdx]) {
+                auto ls = lsRef.lock();
+                if (!ls || !ls->m_mapped || ls->m_namespace != "omarchy-osd")
+                    continue;
+                CBox lbox = ls->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+                damageExpanded(lbox, 24.0);
+            }
+        }
+    });
+
+    return {
+        "libglass",
+        "Unified real-time 240 Hz Liquid Glass compositor engine (SHM protocol, foot, lyra, omarchy-osd, Orion)",
+        "dj",
+        "0.1.0",
+    };
+}
+
+APICALL EXPORT void PLUGIN_EXIT() {
+    g_unloading.store(true, std::memory_order_release);
+    g_winOpenListener.reset();
+    g_winClassListener.reset();
+    g_renderPreListener.reset();
+    g_renderStageListener.reset();
+
+    auto decosCopy = g_decos;
+    for (auto* d : decosCopy) {
+        HyprlandAPI::removeWindowDecoration(g_pHandle, d);
+    }
+    g_decos.clear();
+
+    // Purge any retained pass elements from CRenderPass BEFORE dlclose() unmaps our vtable
+    if (g_pHyprRenderer) {
+        g_pHyprRenderer->m_renderPass.removeAllOfType("CLibGlassPassElement");
+        auto& curPass = g_pHyprRenderer->currentPass();
+        if (&curPass != &g_pHyprRenderer->m_renderPass)
+            curPass.removeAllOfType("CLibGlassPassElement");
+    }
+
+    if (Render::GL::g_pHyprOpenGL) {
+        Render::GL::g_pHyprOpenGL->makeEGLCurrent();
+        g_gl.destroy();
+    }
+
+    g_shm.shutdown();
+}

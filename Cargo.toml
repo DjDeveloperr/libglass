@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/libglass",
+    "crates/libglass-ui",
+    "examples/glass-demo",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Dj <43033058+DjDeveloperr@users.noreply.github.com>"]
+repository = "https://github.com/DjDeveloperr/libglass"
+
+[workspace.dependencies]
+libc = "0.2"
+dirs = "5"
+toml = "0.8"
+bytemuck = { version = "1", features = ["derive"] }
+wgpu = "24"
+pollster = "0.4"
+cosmic-text = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+resvg = "0.44"
+tiny-skia = "0.11"
+ureq = { version = "2", default-features = false, features = ["tls"] }
+libglass = { path = "crates/libglass" }
+libglass-ui = { path = "crates/libglass-ui" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

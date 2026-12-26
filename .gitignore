@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+hypr-plugin/*.so
+hypr-plugin/*.o
+tests/abi_test
+glass-demo.png
+.DS_Store

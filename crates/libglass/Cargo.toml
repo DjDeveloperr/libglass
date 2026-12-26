@@ -1,0 +1,13 @@
+[package]
+name = "libglass"
+description = "Thin Rust client SDK for the libglass Hyprland real-time Liquid Glass compositor engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+libc.workspace = true
+dirs.workspace = true
+toml.workspace = true
