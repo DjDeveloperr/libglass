@@ -26,7 +26,10 @@
 
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/Compositor.hpp>
-#include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/desktop/view/window/WindowMetadata.hpp>
+#include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
+#include <hyprland/src/desktop/view/Popup.hpp>
 #include <hyprland/src/desktop/view/LayerSurface.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
@@ -36,9 +39,11 @@
 #include <hyprland/src/render/gl/GLFramebuffer.hpp>
 #include <hyprland/src/render/pass/PassElement.hpp>
 #include <hyprland/src/render/decorations/IHyprWindowDecoration.hpp>
+#include <hyprland/src/protocols/core/Compositor.hpp>
 #include <hyprland/src/event/EventBus.hpp>
 
 #include <GLES3/gl32.h>
+#include <GLES2/gl2ext.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -50,6 +55,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 static HANDLE            g_pHandle   = nullptr;
@@ -121,6 +127,21 @@ class CGlassShmHost {
             close(m_orionFd);
             m_orionFd = -1;
         }
+    }
+
+    bool hasPopupGlassPid(int32_t pid, bool* outIsLight = nullptr) const {
+        if (!m_shm || pid <= 0) return false;
+        for (uint32_t i = 0; i < LIBGLASS_MAX_REGIONS; ++i) {
+            const auto& r = m_shm->regions[i];
+            if (__atomic_load_n(&r.pid, __ATOMIC_ACQUIRE) == pid) {
+                uint32_t flags = __atomic_load_n(&r.flags, __ATOMIC_ACQUIRE);
+                if ((flags & LIBGLASS_FLAG_POPUP_GLASS) != 0u) {
+                    if (outIsLight) *outIsLight = ((flags & LIBGLASS_FLAG_LIGHT) != 0u);
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     bool hasActivePid(int32_t pid) const {
@@ -222,7 +243,8 @@ class CGlassShmHost {
         m_shm->protocol_caps = LIBGLASS_CAP_UNIFORM_BLUR
                              | LIBGLASS_CAP_PER_CORNER_SDF
                              | LIBGLASS_CAP_MULTI_REGION
-                             | LIBGLASS_CAP_WORKSPACE_SYNC;
+                             | LIBGLASS_CAP_WORKSPACE_SYNC
+                             | LIBGLASS_CAP_POPUP_GLASS;
         __atomic_store_n(&m_shm->plugin_alive, 1u, __ATOMIC_RELEASE);
     }
 
@@ -490,21 +512,234 @@ void main() {
 }
 )";
 
+// Alpha-masked real-time Liquid Glass shader for arbitrary transparent Wayland
+// overlay/popup surfaces (Omarchy Shell panels, notifications, menus, polkit, tooltips).
+static const char* MASKED_GLASS_HEADER_2D = R"(#version 300 es
+precision highp float;
+uniform sampler2D u_surf_tex;
+)";
+
+static const char* MASKED_GLASS_HEADER_EXT = R"(#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+uniform samplerExternalOES u_surf_tex;
+)";
+
+static const char* MASKED_GLASS_BODY = R"(
+in vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_blur_tex;
+uniform vec2 u_buf_scale;      // (blurVisW / maskAllocW, blurVisH / maskAllocH)
+uniform vec2 u_canvas_size;    // visible canvas size in logical px
+uniform vec2 u_surf_origin;    // surface UV at v_uv=(0,0)
+uniform vec2 u_surf_scale;     // surface UV span across v_uv=[0..1]
+uniform vec2 u_surf_px;        // 1 logical px in surface UV space
+uniform float u_opacity;       // compositor fade alpha [0..1]
+uniform float u_dpi_scale;     // monitor HiDPI scale
+uniform float u_base_alpha;    // card fill alpha in QML surface (e.g. 0.14..0.18)
+uniform vec4 u_tint;           // rgba smoked crystal tint
+uniform vec4 u_optics;         // x=refract_px, y=shadow_strength, z=adaptive_max, w=saturation
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+vec3 saturate_color(vec3 c, float amount) {
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    return mix(vec3(luma), c, amount);
+}
+
+float sample_cov(vec2 suv) {
+    if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0)
+        return 0.0;
+    float a = texture(u_surf_tex, suv).a;
+    return smoothstep(0.004, max(u_base_alpha * 0.80, 0.045), a);
+}
+
+void main() {
+    if (u_opacity <= 0.001) {
+        discard;
+    }
+
+    vec2 suv      = u_surf_origin + v_uv * u_surf_scale;
+    float body_cov = sample_cov(suv);
+
+    // Outside card silhouette: fast early-out or soft elevated drop shadow
+    if (body_cov <= 0.0005) {
+        if (u_optics.y <= 0.001) discard;
+
+        // Cheap 5-tap broad bounding check — discards empty overlay pixels immediately
+        float p_c  = sample_cov(suv + vec2(0.0, -9.0) * u_surf_px);
+        float p_t  = sample_cov(suv + vec2(0.0, -22.0) * u_surf_px);
+        float p_r  = sample_cov(suv + vec2(15.0, -10.0) * u_surf_px);
+        float p_l  = sample_cov(suv + vec2(-15.0, -10.0) * u_surf_px);
+        float p_b  = sample_cov(suv + vec2(0.0, 6.0) * u_surf_px);
+        if (p_c + p_t + p_r + p_l + p_b <= 0.001) discard;
+
+        float sh_tight = (
+            sample_cov(suv + vec2(0.0, -3.0) * u_surf_px) * 0.34 +
+            sample_cov(suv + vec2(3.5, -3.0) * u_surf_px) * 0.18 +
+            sample_cov(suv + vec2(-3.5, -3.0) * u_surf_px) * 0.18 +
+            sample_cov(suv + vec2(0.0, 2.0) * u_surf_px) * 0.14 +
+            sample_cov(suv + vec2(5.5, -1.0) * u_surf_px) * 0.08 +
+            sample_cov(suv + vec2(-5.5, -1.0) * u_surf_px) * 0.08
+        );
+        float sh_wide = (
+            p_c * 0.24 +
+            sample_cov(suv + vec2(9.0, -9.0) * u_surf_px) * 0.14 +
+            sample_cov(suv + vec2(-9.0, -9.0) * u_surf_px) * 0.14 +
+            sample_cov(suv + vec2(0.0, -18.0) * u_surf_px) * 0.12 +
+            sample_cov(suv + vec2(15.0, -14.0) * u_surf_px) * 0.08 +
+            sample_cov(suv + vec2(-15.0, -14.0) * u_surf_px) * 0.08 +
+            sample_cov(suv + vec2(12.0, -2.0) * u_surf_px) * 0.07 +
+            sample_cov(suv + vec2(-12.0, -2.0) * u_surf_px) * 0.07 +
+            p_b * 0.06
+        );
+
+        vec2 px = v_uv * u_canvas_size;
+        float canvas_edge = min(min(px.x, u_canvas_size.x - px.x),
+                                min(px.y, u_canvas_size.y - px.y));
+        float edge_fade = smoothstep(0.0, 12.0, canvas_edge);
+        float shadow_a  = clamp((sh_wide * 0.25 + sh_tight * 0.15) * u_opacity * u_optics.y * edge_fade, 0.0, 0.34);
+        if (shadow_a <= 0.001) discard;
+        fragColor = vec4(0.0, 0.0, 0.0, shadow_a);
+        return;
+    }
+
+    // Inside card silhouette: 8-direction alpha-field bevel gradient for Snell refraction
+    vec2 dirs[8];
+    dirs[0] = vec2( 1.0,  0.0);
+    dirs[1] = vec2(-1.0,  0.0);
+    dirs[2] = vec2( 0.0,  1.0);
+    dirs[3] = vec2( 0.0, -1.0);
+    dirs[4] = vec2( 0.7071,  0.7071);
+    dirs[5] = vec2(-0.7071,  0.7071);
+    dirs[6] = vec2( 0.7071, -0.7071);
+    dirs[7] = vec2(-0.7071, -0.7071);
+
+    float avg_inner = 0.0;
+    vec2  grad      = vec2(0.0);
+    for (int i = 0; i < 8; ++i) {
+        float c1 = sample_cov(suv + dirs[i] * 4.5 * u_surf_px);
+        float c2 = sample_cov(suv + dirs[i] * 11.5 * u_surf_px);
+        float c  = c1 * 0.62 + c2 * 0.38;
+        avg_inner += c;
+        grad      -= dirs[i] * c; // points outward toward transparent air
+    }
+    avg_inner *= 0.125;
+
+    float edge_raw   = clamp((1.0 - avg_inner) * 1.45, 0.0, 1.0);
+    float rim_smooth = edge_raw * edge_raw * (3.0 - 2.0 * edge_raw);
+    float glen       = length(grad);
+    vec2  n2         = (glen > 0.001) ? (grad / glen) : vec2(0.0, -1.0);
+
+    float dome_z = sqrt(max(1.0 - rim_smooth * rim_smooth, 0.22));
+    float slope  = (rim_smooth / dome_z) * 0.40;
+    vec3  N3     = normalize(vec3(n2 * slope, 1.0));
+
+    vec3 incident = vec3(0.0, 0.0, -1.0);
+    vec3 refr_r   = refract(incident, N3, 1.0 / 1.485);
+    vec3 refr_g   = refract(incident, N3, 1.0 / 1.500);
+    vec3 refr_b   = refract(incident, N3, 1.0 / 1.515);
+
+    float thickness = u_optics.x;
+    vec2 shift_r    = (refr_r.xy / max(-refr_r.z, 0.45)) * thickness;
+    vec2 shift_g    = (refr_g.xy / max(-refr_g.z, 0.45)) * thickness;
+    vec2 shift_b    = (refr_b.xy / max(-refr_b.z, 0.45)) * thickness;
+
+    vec2 inv_size = 1.0 / max(u_canvas_size, vec2(1.0));
+    vec2 uv_r = clamp(v_uv + shift_r * inv_size, vec2(0.002), vec2(0.998)) * u_buf_scale;
+    vec2 uv_g = clamp(v_uv + shift_g * inv_size, vec2(0.002), vec2(0.998)) * u_buf_scale;
+    vec2 uv_b = clamp(v_uv + shift_b * inv_size, vec2(0.002), vec2(0.998)) * u_buf_scale;
+
+    vec3 refracted = vec3(
+        texture(u_blur_tex, uv_r).r,
+        texture(u_blur_tex, uv_g).g,
+        texture(u_blur_tex, uv_b).b
+    );
+    refracted = saturate_color(refracted, u_optics.w);
+
+    // Smoked dark crystal absorption + adaptive bright-backdrop legibility guard
+    float bg_luma  = dot(refracted, vec3(0.2126, 0.7152, 0.0722));
+    float adaptive = smoothstep(0.48, 0.90, bg_luma) * u_optics.z;
+    float tint_a   = clamp(u_tint.a + adaptive, 0.0, 0.78);
+    vec3 col       = mix(refracted, u_tint.rgb, tint_a);
+
+    // Subtle inner bevel refractive luminance lift (QML BorderOverlay provides the crisp 1px rim)
+    vec2 light_tl = normalize(vec2(-0.55, -0.835));
+    vec2 light_br = normalize(vec2(0.55, 0.835));
+    float spec_tl = pow(max(dot(n2, light_tl), 0.0), 2.1);
+    float spec_br = pow(max(dot(n2, light_br), 0.0), 2.3);
+    float bright_damp = 1.0 - smoothstep(0.60, 0.96, bg_luma) * 0.30;
+    col += refracted * 0.10 * bright_damp * rim_smooth * (0.24 + 0.44 * spec_tl + 0.22 * spec_br);
+
+    vec2 px    = v_uv * u_canvas_size;
+    float grain = (hash12(px * max(u_dpi_scale, 1.0)) - 0.5) * 0.004;
+    col = clamp(col + vec3(grain), vec3(0.0), vec3(1.0));
+
+    float body_a = body_cov * u_opacity;
+    fragColor    = vec4(col * body_a, body_a);
+}
+)";
+
 // -----------------------------------------------------------------------------
 // Grow-Only Shared GPU Pipeline (zero per-frame texture reallocations!)
 // -----------------------------------------------------------------------------
+struct SMaskedUniforms {
+    GLint uBlurTex    = -1;
+    GLint uSurfTex    = -1;
+    GLint uBufScale   = -1;
+    GLint uCanvasSize = -1;
+    GLint uSurfOrigin = -1;
+    GLint uSurfScale  = -1;
+    GLint uSurfPx     = -1;
+    GLint uOpacity    = -1;
+    GLint uDpiScale   = -1;
+    GLint uBaseAlpha  = -1;
+    GLint uTint       = -1;
+    GLint uOptics     = -1;
+
+    void fetch(GLuint prog) {
+        if (!prog) return;
+        uBlurTex    = glGetUniformLocation(prog, "u_blur_tex");
+        uSurfTex    = glGetUniformLocation(prog, "u_surf_tex");
+        uBufScale   = glGetUniformLocation(prog, "u_buf_scale");
+        uCanvasSize = glGetUniformLocation(prog, "u_canvas_size");
+        uSurfOrigin = glGetUniformLocation(prog, "u_surf_origin");
+        uSurfScale  = glGetUniformLocation(prog, "u_surf_scale");
+        uSurfPx     = glGetUniformLocation(prog, "u_surf_px");
+        uOpacity    = glGetUniformLocation(prog, "u_opacity");
+        uDpiScale   = glGetUniformLocation(prog, "u_dpi_scale");
+        uBaseAlpha  = glGetUniformLocation(prog, "u_base_alpha");
+        uTint       = glGetUniformLocation(prog, "u_tint");
+        uOptics     = glGetUniformLocation(prog, "u_optics");
+    }
+};
+
 struct SGlassGL {
-    bool   ready     = false;
-    bool   failed    = false;
-    GLuint vao       = 0;
-    GLuint blurProg  = 0;
-    GLuint glassProg = 0;
+    bool   ready            = false;
+    bool   failed           = false;
+    GLuint vao              = 0;
+    GLuint blurProg         = 0;
+    GLuint glassProg        = 0;
+    GLuint masked2dProg     = 0;
+    GLuint maskedExtProg    = 0;
 
     int    allocW      = 0;
     int    allocH      = 0;
     GLuint srcFbo      = 0, srcTex      = 0;
     GLuint faceTmpFbo  = 0, faceTmpTex  = 0;
     GLuint faceBlurFbo = 0, faceBlurTex = 0;
+
+    // Dedicated downsampled blur targets for full-screen / column overlay masks (keeps 5K 240Hz ultra-fast!)
+    int    maskAllocW  = 0;
+    int    maskAllocH  = 0;
+    GLuint maskSrcFbo  = 0, maskSrcTex  = 0;
+    GLuint maskTmpFbo  = 0, maskTmpTex  = 0;
+    GLuint maskBlurFbo = 0, maskBlurTex = 0;
 
     // Blur uniforms
     GLint uBlurTex      = -1;
@@ -531,6 +766,9 @@ struct SGlassGL {
     GLint uGlassTint       = -1;
     GLint uGlassOptics     = -1;
     GLint uGlassOptics2    = -1;
+
+    SMaskedUniforms uMasked2d;
+    SMaskedUniforms uMaskedExt;
 
     static GLuint compileShader(GLenum type, const char* src) {
         GLuint sh = glCreateShader(type);
@@ -580,6 +818,13 @@ struct SGlassGL {
             failed = true;
             return false;
         }
+
+        std::string src2d  = std::string(MASKED_GLASS_HEADER_2D) + MASKED_GLASS_BODY;
+        std::string srcExt = std::string(MASKED_GLASS_HEADER_EXT) + MASKED_GLASS_BODY;
+        masked2dProg       = linkProgram(FULLSCREEN_VERT, src2d.c_str());
+        maskedExtProg      = linkProgram(FULLSCREEN_VERT, srcExt.c_str());
+        uMasked2d.fetch(masked2dProg);
+        uMaskedExt.fetch(maskedExtProg);
 
         uBlurTex      = glGetUniformLocation(blurProg, "u_tex");
         uBlurUvOrigin = glGetUniformLocation(blurProg, "u_uv_origin");
@@ -638,16 +883,37 @@ struct SGlassGL {
         return ok;
     }
 
+    bool ensureMaskTargets(int w, int h) {
+        if (w <= 0 || h <= 0) return false;
+        if (w <= maskAllocW && h <= maskAllocH && maskBlurTex) return true;
+        int newW = std::max(w, maskAllocW);
+        int newH = std::max(h, maskAllocH);
+        bool ok  = allocFboTex(maskSrcFbo, maskSrcTex, newW, newH)
+                && allocFboTex(maskTmpFbo, maskTmpTex, newW, newH)
+                && allocFboTex(maskBlurFbo, maskBlurTex, newW, newH);
+        if (ok) {
+            maskAllocW = newW;
+            maskAllocH = newH;
+        }
+        return ok;
+    }
+
     void destroy() {
         auto delFbo = [](GLuint& f) { if (f) { glDeleteFramebuffers(1, &f); f = 0; } };
         auto delTex = [](GLuint& t) { if (t) { glDeleteTextures(1, &t); t = 0; } };
         delFbo(srcFbo);      delTex(srcTex);
         delFbo(faceTmpFbo);  delTex(faceTmpTex);
         delFbo(faceBlurFbo); delTex(faceBlurTex);
-        if (blurProg)  { glDeleteProgram(blurProg);  blurProg  = 0; }
-        if (glassProg) { glDeleteProgram(glassProg); glassProg = 0; }
-        if (vao)       { glDeleteVertexArrays(1, &vao); vao    = 0; }
+        delFbo(maskSrcFbo);  delTex(maskSrcTex);
+        delFbo(maskTmpFbo);  delTex(maskTmpTex);
+        delFbo(maskBlurFbo); delTex(maskBlurTex);
+        if (blurProg)      { glDeleteProgram(blurProg);      blurProg      = 0; }
+        if (glassProg)     { glDeleteProgram(glassProg);     glassProg     = 0; }
+        if (masked2dProg)  { glDeleteProgram(masked2dProg);  masked2dProg  = 0; }
+        if (maskedExtProg) { glDeleteProgram(maskedExtProg); maskedExtProg = 0; }
+        if (vao)           { glDeleteVertexArrays(1, &vao);  vao           = 0; }
         allocW = allocH = 0;
+        maskAllocW = maskAllocH = 0;
         ready = false;
     }
 };
@@ -669,7 +935,7 @@ struct SGLStateGuard {
     GLboolean colorMask[4]  = {};
     GLint     blendEqRgb = 0, blendEqA = 0;
     GLint     blendSrcRgb = 0, blendDstRgb = 0, blendSrcA = 0, blendDstA = 0;
-    GLint     program = 0, vao = 0, activeTex = 0, tex0 = 0;
+    GLint     program = 0, vao = 0, activeTex = 0, tex0 = 0, tex1_2d = 0, tex1_ext = 0;
 
     SGLStateGuard() {
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
@@ -693,6 +959,9 @@ struct SGLStateGuard {
         glGetIntegerv(GL_ACTIVE_TEXTURE, &activeTex);
         glActiveTexture(GL_TEXTURE0);
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex0);
+        glActiveTexture(GL_TEXTURE1);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex1_2d);
+        glGetIntegerv(GL_TEXTURE_BINDING_EXTERNAL_OES, &tex1_ext);
     }
 
     ~SGLStateGuard() {
@@ -710,6 +979,9 @@ struct SGLStateGuard {
         glBlendFuncSeparate(blendSrcRgb, blendDstRgb, blendSrcA, blendDstA);
         glUseProgram(static_cast<GLuint>(program));
         glBindVertexArray(static_cast<GLuint>(vao));
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(tex1_2d));
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, static_cast<GLuint>(tex1_ext));
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(tex0));
         glActiveTexture(static_cast<GLenum>(activeTex));
@@ -747,18 +1019,18 @@ class CLibGlassPassElement : public IPassElement {
   public:
     explicit CLibGlassPassElement(const SGlassDrawSpec& spec) : m_spec(spec) {}
 
-    bool needsLiveBlur() override { return false; }
-    bool needsPrecomputeBlur() override { return false; }
-    bool undiscardable() override { return true; }
-    bool disableSimplification() override { return true; }
+    bool needsLiveBlur(Render::CRenderContext&) override { return false; }
+    bool needsPrecomputeBlur(Render::CRenderContext&) override { return false; }
+    bool undiscardable(Render::CRenderContext&) override { return true; }
+    bool disableSimplification(Render::CRenderContext&) override { return true; }
     const char* passName() override { return "CLibGlassPassElement"; }
     ePassElementType type() override { return EK_CUSTOM; }
 
-    std::optional<CBox> boundingBox() override {
+    std::optional<CBox> boundingBox(Render::CRenderContext&) override {
         return m_spec.monLocalCanvas;
     }
 
-    std::vector<UP<IPassElement>> draw() override {
+    std::vector<UP<IPassElement>> draw(Render::CRenderContext& ctx) override {
         if (g_unloading.load(std::memory_order_acquire))
             return {};
         if (!g_pHyprRenderer || g_pHyprRenderer->type() != Render::IHyprRenderer::RT_GL)
@@ -766,7 +1038,7 @@ class CLibGlassPassElement : public IPassElement {
         if (m_spec.opacity <= 0.001f || m_spec.glassW <= 1.0f || m_spec.glassH <= 1.0f)
             return {};
 
-        auto fb = g_pHyprRenderer->m_renderData.currentFB;
+        auto fb = ctx.m_data.currentFB;
         if (!fb)
             return {};
         auto* glfb = dynamic_cast<Render::GL::CGLFramebuffer*>(fb.get());
@@ -941,6 +1213,201 @@ class CLibGlassPassElement : public IPassElement {
 };
 
 // -----------------------------------------------------------------------------
+// Alpha-Masked Liquid Glass Pass Element (Quickshell overlays, toasts & popups)
+// -----------------------------------------------------------------------------
+struct SMaskedGlassDrawSpec {
+    CBox                 monLocalCanvas = {};
+    CBox                 monLocalSurf   = {};
+    float                monScale       = 1.0f;
+    float                opacity        = 1.0f;
+    float                baseAlpha      = 0.14f;
+    float                blurSigma      = 5.6f;
+    float                refractPx      = 9.5f;
+    float                shadowStrength = 0.88f;
+    float                adaptiveMax    = 0.28f;
+    float                saturation     = 1.20f;
+    float                tint[4]        = {0.0f, 0.0f, 0.0f, 0.36f};
+    SP<Render::ITexture> surfTex;
+};
+
+class CLibGlassMaskedPassElement : public IPassElement {
+  public:
+    explicit CLibGlassMaskedPassElement(const SMaskedGlassDrawSpec& spec) : m_spec(spec) {}
+
+    bool needsLiveBlur(Render::CRenderContext&) override { return false; }
+    bool needsPrecomputeBlur(Render::CRenderContext&) override { return false; }
+    bool undiscardable(Render::CRenderContext&) override { return true; }
+    bool disableSimplification(Render::CRenderContext&) override { return true; }
+    const char* passName() override { return "CLibGlassMaskedPassElement"; }
+    ePassElementType type() override { return EK_CUSTOM; }
+
+    std::optional<CBox> boundingBox(Render::CRenderContext&) override {
+        return m_spec.monLocalCanvas;
+    }
+
+    std::vector<UP<IPassElement>> draw(Render::CRenderContext& ctx) override {
+        if (g_unloading.load(std::memory_order_acquire))
+            return {};
+        if (!g_pHyprRenderer || g_pHyprRenderer->type() != Render::IHyprRenderer::RT_GL)
+            return {};
+        if (!m_spec.surfTex || m_spec.surfTex->m_texID == 0 || m_spec.opacity <= 0.001f)
+            return {};
+        if (m_spec.monLocalSurf.width <= 1.0 || m_spec.monLocalSurf.height <= 1.0)
+            return {};
+
+        auto fb = ctx.m_data.currentFB;
+        if (!fb)
+            return {};
+        auto* glfb = dynamic_cast<Render::GL::CGLFramebuffer*>(fb.get());
+        if (!glfb)
+            return {};
+
+        int fbW = static_cast<int>(std::lround(fb->m_size.x));
+        int fbH = static_cast<int>(std::lround(fb->m_size.y));
+        if (fbW <= 0 || fbH <= 0)
+            return {};
+
+        float scale = std::max(m_spec.monScale, 1.0f);
+        int rx0     = static_cast<int>(std::lround(m_spec.monLocalCanvas.x * scale));
+        int ry0     = static_cast<int>(std::lround(m_spec.monLocalCanvas.y * scale));
+        int capW    = static_cast<int>(std::lround(m_spec.monLocalCanvas.width * scale));
+        int capH    = static_cast<int>(std::lround(m_spec.monLocalCanvas.height * scale));
+        if (capW <= 4 || capH <= 4)
+            return {};
+
+        int visRx0 = std::clamp(rx0, 0, fbW);
+        int visRy0 = std::clamp(ry0, 0, fbH);
+        int visRx1 = std::clamp(rx0 + capW, 0, fbW);
+        int visRy1 = std::clamp(ry0 + capH, 0, fbH);
+        int visW   = visRx1 - visRx0;
+        int visH   = visRy1 - visRy0;
+        if (visW <= 4 || visH <= 4)
+            return {};
+
+        bool isExt = (m_spec.surfTex->m_type == Render::TEXTURE_EXTERNAL);
+
+        // Adaptive downsample divisor keeps 5K 240Hz overlays under 0.15ms while
+        // preserving exact smooth Gaussian frost (Nyquist-safe for sigma >= 4px).
+        int64_t visPixels = static_cast<int64_t>(visW) * static_cast<int64_t>(visH);
+        int     div       = (visPixels > 2500000) ? 4 : ((visPixels > 450000) ? 2 : 1);
+        int     blurW     = std::max(visW / div, 4);
+        int     blurH     = std::max(visH / div, 4);
+
+        SGLStateGuard stateGuard;
+
+        if (!g_gl.ensureInit() || !g_gl.ensureMaskTargets(blurW, blurH))
+            return {};
+
+        GLuint                 prog = isExt ? g_gl.maskedExtProg : g_gl.masked2dProg;
+        const SMaskedUniforms& uni  = isExt ? g_gl.uMaskedExt : g_gl.uMasked2d;
+        if (!prog)
+            return {};
+
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_BLEND);
+        glDisable(GL_STENCIL_TEST);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_DEPTH_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glBlendEquation(GL_FUNC_ADD);
+        glBindVertexArray(g_gl.vao);
+
+        // Hardware linear-filtered downsample blit into maskSrcFbo
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, glfb->getFBID());
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_gl.maskSrcFbo);
+        glBlitFramebuffer(visRx0, visRy0, visRx1, visRy1,
+                          0, 0, blurW, blurH,
+                          GL_COLOR_BUFFER_BIT, GL_LINEAR);
+
+        // Separable uniform Gaussian blur at downsampled resolution
+        glViewport(0, 0, blurW, blurH);
+        glUseProgram(g_gl.blurProg);
+        glUniform1i(g_gl.uBlurTex, 0);
+        glActiveTexture(GL_TEXTURE0);
+
+        float effDiv     = static_cast<float>(visW) / static_cast<float>(blurW);
+        float blurSigma  = std::max(m_spec.blurSigma * scale / std::max(effDiv, 1.0f), 0.75f);
+        float blurRadius = std::clamp(std::ceil(blurSigma * 2.4f), 3.0f, 32.0f);
+
+        float bufScaleX = static_cast<float>(blurW) / static_cast<float>(g_gl.maskAllocW);
+        float bufScaleY = static_cast<float>(blurH) / static_cast<float>(g_gl.maskAllocH);
+        float invAllocW = 1.0f / static_cast<float>(g_gl.maskAllocW);
+        float invAllocH = 1.0f / static_cast<float>(g_gl.maskAllocH);
+        float bufMinX   = 0.5f * invAllocW;
+        float bufMinY   = 0.5f * invAllocH;
+        float bufMaxX   = (static_cast<float>(blurW) - 0.5f) * invAllocW;
+        float bufMaxY   = (static_cast<float>(blurH) - 0.5f) * invAllocH;
+
+        auto runMaskBlur = [&](GLuint dstFbo, GLuint inTex, float dx, float dy) {
+            glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
+            glBindTexture(GL_TEXTURE_2D, inTex);
+            glUniform2f(g_gl.uBlurUvOrigin, 0.0f, 0.0f);
+            glUniform2f(g_gl.uBlurUvSize, bufScaleX, bufScaleY);
+            glUniform2f(g_gl.uBlurUvMin, bufMinX, bufMinY);
+            glUniform2f(g_gl.uBlurUvMax, bufMaxX, bufMaxY);
+            glUniform2f(g_gl.uBlurDir, dx, dy);
+            glUniform1f(g_gl.uBlurSigma, blurSigma);
+            glUniform1f(g_gl.uBlurRadius, blurRadius);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        };
+
+        runMaskBlur(g_gl.maskTmpFbo, g_gl.maskSrcTex, invAllocW, 0.0f);
+        runMaskBlur(g_gl.maskBlurFbo, g_gl.maskTmpTex, 0.0f, invAllocH);
+
+        // Composite alpha-masked Liquid Glass + drop shadow directly into live currentFB
+        glBindFramebuffer(GL_FRAMEBUFFER, glfb->getFBID());
+        glViewport(visRx0, visRy0, visW, visH);
+
+        glEnable(GL_BLEND);
+        glBlendEquation(GL_FUNC_ADD);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+        glUseProgram(prog);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, g_gl.maskBlurTex);
+        glUniform1i(uni.uBlurTex, 0);
+
+        glActiveTexture(GL_TEXTURE1);
+        GLenum surfTarget = isExt ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
+        glBindTexture(surfTarget, m_spec.surfTex->m_texID);
+        glTexParameteri(surfTarget, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(surfTarget, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(surfTarget, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(surfTarget, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glUniform1i(uni.uSurfTex, 1);
+
+        float visX0      = static_cast<float>(visRx0) / scale;
+        float visY0      = static_cast<float>(visRy0) / scale;
+        float visCanvasW = static_cast<float>(visW) / scale;
+        float visCanvasH = static_cast<float>(visH) / scale;
+
+        float surfW       = static_cast<float>(m_spec.monLocalSurf.width);
+        float surfH       = static_cast<float>(m_spec.monLocalSurf.height);
+        float surfOriginX = (visX0 - static_cast<float>(m_spec.monLocalSurf.x)) / surfW;
+        float surfOriginY = (visY0 - static_cast<float>(m_spec.monLocalSurf.y)) / surfH;
+        float surfScaleX  = visCanvasW / surfW;
+        float surfScaleY  = visCanvasH / surfH;
+
+        glUniform2f(uni.uBufScale, bufScaleX, bufScaleY);
+        glUniform2f(uni.uCanvasSize, visCanvasW, visCanvasH);
+        glUniform2f(uni.uSurfOrigin, surfOriginX, surfOriginY);
+        glUniform2f(uni.uSurfScale, surfScaleX, surfScaleY);
+        glUniform2f(uni.uSurfPx, 1.0f / surfW, 1.0f / surfH);
+        glUniform1f(uni.uOpacity, m_spec.opacity);
+        glUniform1f(uni.uDpiScale, scale);
+        glUniform1f(uni.uBaseAlpha, m_spec.baseAlpha);
+        glUniform4f(uni.uTint, m_spec.tint[0], m_spec.tint[1], m_spec.tint[2], m_spec.tint[3]);
+        glUniform4f(uni.uOptics, m_spec.refractPx, m_spec.shadowStrength, m_spec.adaptiveMax, m_spec.saturation);
+
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        return {};
+    }
+
+  private:
+    SMaskedGlassDrawSpec m_spec;
+};
+
+// -----------------------------------------------------------------------------
 // Window Classification & Workspace-Offset Helpers
 // -----------------------------------------------------------------------------
 enum class EBuiltinGlassRule {
@@ -950,13 +1417,43 @@ enum class EBuiltinGlassRule {
     OrionLegacy,
 };
 
+static bool isFootProcess(int32_t pid) {
+    if (pid <= 0) return false;
+    static std::unordered_map<int32_t, bool> cache;
+    if (auto it = cache.find(pid); it != cache.end())
+        return it->second;
+
+    if (cache.size() > 256)
+        cache.clear();
+
+    bool        isFoot = false;
+    std::string path   = "/proc/" + std::to_string(pid) + "/comm";
+    int         fd     = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char    buf[64] = {};
+        ssize_t n       = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n > 0) {
+            while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
+                --n;
+            buf[n] = '\0';
+            std::string comm(buf);
+            if (comm == "foot" || comm == "footclient")
+                isFoot = true;
+        }
+    }
+    cache[pid] = isFoot;
+    return isFoot;
+}
+
 static EBuiltinGlassRule classifyBuiltinRule(PHLWINDOW pWindow) {
     if (!pWindow) return EBuiltinGlassRule::None;
-    const auto& cls  = pWindow->m_class;
-    const auto& icls = pWindow->m_initialClass;
+    const auto& cls  = pWindow->metadata().appID();
+    const auto& icls = pWindow->metadata().initialAppID();
 
     if (cls == "foot" || cls == "org.codeberg.dnkl.foot" || cls == "footclient"
-        || icls == "foot" || icls == "org.codeberg.dnkl.foot" || icls == "footclient")
+        || icls == "foot" || icls == "org.codeberg.dnkl.foot" || icls == "footclient"
+        || isFootProcess(static_cast<int32_t>(pWindow->backend().pid())))
         return EBuiltinGlassRule::Foot;
 
     if (cls == "lyra" || icls == "lyra")
@@ -970,20 +1467,21 @@ static EBuiltinGlassRule classifyBuiltinRule(PHLWINDOW pWindow) {
 }
 
 static Vector2D windowRenderOffset(PHLWINDOW win) {
-    Vector2D off = win->m_floatingOffset;
-    if (!win->m_pinned && win->m_workspace && win->m_workspace->m_renderOffset) {
+    Vector2D off = win->presentation().floatingOffset();
+    if (!static_cast<bool>(win->m_state & Desktop::View::WINDOW_STATE_PINNED)
+        && win->m_workspace && win->m_workspace->m_renderOffset) {
         off += win->m_workspace->m_renderOffset->value();
     }
     return off;
 }
 
 static bool computeOrionLegacyWorldBox(PHLWINDOW win, CBox& outBox, bool& outIsDark) {
-    if (!win || !win->m_isMapped) return false;
+    if (!win || !win->mapped()) return false;
     CBox wbox = win->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
     if (wbox.width <= 4.0 || wbox.height <= 4.0) return false;
 
     OrionGlassSlot slot{};
-    if (!g_shm.findOrionLegacySlot(static_cast<int32_t>(win->getPID()),
+    if (!g_shm.findOrionLegacySlot(static_cast<int32_t>(win->backend().pid()),
                                    static_cast<float>(wbox.width),
                                    static_cast<float>(wbox.height),
                                    slot)) {
@@ -1037,11 +1535,11 @@ class CLibGlassDeco : public IHyprWindowDecoration {
     void updateWindow(PHLWINDOW) override {}
     void damageEntire() override {}
 
-    void draw(PHLMONITOR pMonitor, float const& a) override {
+    void draw(Render::CRenderContext& ctx, PHLMONITOR pMonitor, float const& a, const Render::SWindowRenderPresentation&) override {
         if (g_unloading.load(std::memory_order_acquire))
             return;
         auto win = m_pWindow.lock();
-        if (!win || !pMonitor || !win->m_isMapped || !g_pHyprRenderer)
+        if (!win || !pMonitor || !win->mapped() || !g_pHyprRenderer)
             return;
 
         CBox wbox = win->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
@@ -1051,14 +1549,14 @@ class CLibGlassDeco : public IHyprWindowDecoration {
         Vector2D off      = windowRenderOffset(win);
         float    winAlpha = std::clamp(a, 0.0f, 1.0f);
         bool     isActive = Desktop::focusState() && Desktop::focusState()->isWindowActive(win);
-        float    winRad   = static_cast<float>(win->rounding());
+        float    winRad   = win->presentation().rounding();
         bool     fullBleed = (wbox.width >= pMonitor->m_size.x - 1.0 && wbox.height >= pMonitor->m_size.y - 1.0);
         if (winRad <= 0.5f && !fullBleed)
             winRad = 12.0f;
 
         // 1. Native libglass SHM regions (highest priority — any app!)
         std::vector<LibGlassRegion> regions;
-        g_shm.collectNativeRegions(static_cast<int32_t>(win->getPID()),
+        g_shm.collectNativeRegions(static_cast<int32_t>(win->backend().pid()),
                                    static_cast<float>(wbox.width),
                                    static_cast<float>(wbox.height),
                                    regions);
@@ -1134,7 +1632,7 @@ class CLibGlassDeco : public IHyprWindowDecoration {
                 spec.magFactor   = ((reg.flags & LIBGLASS_FLAG_MAGNIFY) != 0u) ? 0.008f : 0.0f;
                 spec.rimEnabled  = ((reg.flags & LIBGLASS_FLAG_NO_RIM) != 0u) ? 0.0f : 1.0f;
 
-                g_pHyprRenderer->addPassElement(makeUnique<CLibGlassPassElement>(spec));
+                Render::IHyprRenderer::addPassElement(ctx, makeUnique<CLibGlassPassElement>(spec));
             }
             return;
         }
@@ -1195,7 +1693,7 @@ class CLibGlassDeco : public IHyprWindowDecoration {
             spec.magFactor      = 0.0f;
             spec.rimEnabled     = 1.0f;
 
-            g_pHyprRenderer->addPassElement(makeUnique<CLibGlassPassElement>(spec));
+            Render::IHyprRenderer::addPassElement(ctx, makeUnique<CLibGlassPassElement>(spec));
             return;
         }
 
@@ -1245,7 +1743,7 @@ class CLibGlassDeco : public IHyprWindowDecoration {
                 spec.saturation  = 1.16f;
             }
 
-            g_pHyprRenderer->addPassElement(makeUnique<CLibGlassPassElement>(spec));
+            Render::IHyprRenderer::addPassElement(ctx, makeUnique<CLibGlassPassElement>(spec));
             return;
         }
 
@@ -1261,6 +1759,159 @@ class CLibGlassDeco : public IHyprWindowDecoration {
     std::vector<CBox> m_lastWorldBoxes;
 };
 
+// -----------------------------------------------------------------------------
+// Window Decoration (DECORATION_LAYER_OVER — Above Window / Below xdg_popups!)
+// Renders 240 Hz optical Liquid Glass directly behind context menus, keychain
+// popovers, and menu popups, blurring the live webpage + desktop underneath.
+// -----------------------------------------------------------------------------
+class CLibGlassPopupDeco;
+static std::vector<CLibGlassPopupDeco*> g_popupDecos;
+
+class CLibGlassPopupDeco : public IHyprWindowDecoration {
+  public:
+    explicit CLibGlassPopupDeco(PHLWINDOW pWindow)
+        : IHyprWindowDecoration(pWindow), m_pWindow(pWindow) {
+        g_popupDecos.push_back(this);
+    }
+
+    ~CLibGlassPopupDeco() override {
+        g_popupDecos.erase(std::remove(g_popupDecos.begin(), g_popupDecos.end(), this), g_popupDecos.end());
+    }
+
+    SDecorationPositioningInfo getPositioningInfo() override {
+        SDecorationPositioningInfo info;
+        info.policy   = DECORATION_POSITION_ABSOLUTE;
+        info.edges    = 0;
+        info.priority = 0;
+        info.reserved = false;
+        return info;
+    }
+
+    void             onPositioningReply(const SDecorationPositioningReply&) override {}
+    eDecorationType  getDecorationType() override { return DECORATION_CUSTOM; }
+    eDecorationLayer getDecorationLayer() override { return DECORATION_LAYER_OVER; }
+    uint64_t         getDecorationFlags() override { return DECORATION_NON_SOLID; }
+    std::string      getDisplayName() override { return "LibGlassPopup"; }
+    void             updateWindow(PHLWINDOW) override {}
+    void             damageEntire() override {}
+
+    void draw(Render::CRenderContext& ctx, PHLMONITOR pMonitor, float const& a, const Render::SWindowRenderPresentation&) override {
+        if (g_unloading.load(std::memory_order_acquire))
+            return;
+        auto win = m_pWindow.lock();
+        if (!win || !pMonitor || !win->mapped() || !g_pHyprRenderer
+            || !win->popupHead() || win->popupMappedTreeSize() == 0) {
+            m_lastWorldBoxes.clear();
+            return;
+        }
+
+        bool isLight = false;
+        bool enabled = g_shm.hasPopupGlassPid(static_cast<int32_t>(win->backend().pid()), &isLight);
+        if (!enabled && classifyBuiltinRule(win) == EBuiltinGlassRule::OrionLegacy) {
+            enabled = true;
+            isLight = false;
+        }
+        if (!enabled) {
+            m_lastWorldBoxes.clear();
+            return;
+        }
+
+        Vector2D off      = windowRenderOffset(win);
+        float    winAlpha = std::clamp(a, 0.0f, 1.0f);
+        m_lastWorldBoxes.clear();
+
+        auto head = win->popupHead();
+        head->breadthfirst(
+            [&](SP<Desktop::View::CPopup> p, void*) {
+                if (!p || p == head || p->inert() || !p->mapped())
+                    return;
+
+                CBox pbox{};
+                if (auto lb = p->logicalBox(); lb && lb->width > 4.0 && lb->height > 4.0) {
+                    pbox = *lb;
+                } else {
+                    Vector2D pos = p->coordsGlobal();
+                    Vector2D sz  = p->size();
+                    pbox         = {pos.x, pos.y, sz.x, sz.y};
+                }
+
+                // Skip tiny 1-line tooltips so only real menus/popovers receive Liquid Glass
+                if (pbox.width < 48.0 || pbox.height < 34.0)
+                    return;
+
+                auto& fadeVar  = p->alpha().get(Desktop::View::POPUP_ALPHA_FADE);
+                float pAlpha   = fadeVar ? std::clamp(fadeVar->value(), 0.0f, 1.0f) : 1.0f;
+                float effAlpha = std::clamp(pAlpha * winAlpha, 0.0f, 1.0f);
+                if (effAlpha <= 0.001f)
+                    return;
+
+                pbox.x += off.x;
+                pbox.y += off.y;
+
+                constexpr double pad = 26.0;
+                const double     mx0 = pMonitor->m_position.x;
+                const double     my0 = pMonitor->m_position.y;
+                const double     mx1 = mx0 + pMonitor->m_size.x;
+                const double     my1 = my0 + pMonitor->m_size.y;
+
+                const double cx0 = std::max(mx0, pbox.x - pad);
+                const double cy0 = std::max(my0, pbox.y - pad);
+                const double cx1 = std::min(mx1, pbox.x + pbox.width + pad);
+                const double cy1 = std::min(my1, pbox.y + pbox.height + pad);
+                if (cx1 - cx0 <= 4.0 || cy1 - cy0 <= 4.0)
+                    return;
+
+                CBox canvasWorld = {cx0, cy0, cx1 - cx0, cy1 - cy0};
+                m_lastWorldBoxes.push_back(canvasWorld);
+
+                SGlassDrawSpec spec;
+                spec.monLocalCanvas = {cx0 - mx0, cy0 - my0, cx1 - cx0, cy1 - cy0};
+                spec.monScale       = pMonitor->m_scale;
+                spec.glassX         = static_cast<float>(pbox.x - cx0);
+                spec.glassY         = static_cast<float>(pbox.y - cy0);
+                spec.glassW         = static_cast<float>(pbox.width);
+                spec.glassH         = static_cast<float>(pbox.height);
+                spec.radii[0] = spec.radii[1] = spec.radii[2] = spec.radii[3] = 14.0f;
+                spec.shapeN         = 2.32f;
+                spec.opacity        = effAlpha;
+                spec.scale          = 0.985f + 0.015f * effAlpha;
+                spec.isLight        = isLight ? 1.0f : 0.0f;
+                spec.tint[0]        = isLight ? 0.96f : 0.0f;
+                spec.tint[1]        = isLight ? 0.97f : 0.0f;
+                spec.tint[2]        = isLight ? 0.99f : 0.0f;
+                spec.tint[3]        = isLight ? 0.50f : 0.46f;
+                spec.blurSigma      = 5.4f;
+                spec.bevelW         = 12.0f;
+                spec.refractPx      = 9.5f;
+                spec.shadowStrength = 0.92f;
+                spec.specPower      = isLight ? 0.52f : 0.44f;
+                spec.adaptiveMax    = isLight ? 0.18f : 0.26f;
+                spec.saturation     = 1.22f;
+                spec.magFactor      = 0.005f;
+                spec.rimEnabled     = 1.0f;
+
+                Render::IHyprRenderer::addPassElement(ctx, makeUnique<CLibGlassPassElement>(spec));
+            },
+            nullptr);
+    }
+
+    PHLWINDOWREF             window() const { return m_pWindow; }
+    const std::vector<CBox>& lastWorldBoxes() const { return m_lastWorldBoxes; }
+    void                     clearLastWorldBoxes() { m_lastWorldBoxes.clear(); }
+
+  private:
+    PHLWINDOWREF      m_pWindow;
+    std::vector<CBox> m_lastWorldBoxes;
+};
+
+static bool hasPopupDecoForWindow(PHLWINDOW pWindow) {
+    for (auto* d : g_popupDecos) {
+        if (d->window().lock() == pWindow)
+            return true;
+    }
+    return false;
+}
+
 static bool hasDecoForWindow(PHLWINDOW pWindow) {
     for (auto* d : g_decos) {
         if (d->window().lock() == pWindow)
@@ -1270,28 +1921,229 @@ static bool hasDecoForWindow(PHLWINDOW pWindow) {
 }
 
 static void attachIfEligible(PHLWINDOW pWindow) {
-    if (!pWindow || hasDecoForWindow(pWindow))
+    if (!pWindow)
         return;
 
-    bool eligible = (classifyBuiltinRule(pWindow) != EBuiltinGlassRule::None)
-                 || g_shm.hasActivePid(static_cast<int32_t>(pWindow->getPID()));
-    if (!eligible)
-        return;
+    const auto rule = classifyBuiltinRule(pWindow);
+    const int32_t pid = static_cast<int32_t>(pWindow->backend().pid());
 
-    HyprlandAPI::addWindowDecoration(g_pHandle, pWindow, makeUnique<CLibGlassDeco>(pWindow));
+    if (!hasDecoForWindow(pWindow)) {
+        bool eligible = (rule != EBuiltinGlassRule::None) || g_shm.hasActivePid(pid);
+        if (eligible) {
+            HyprlandAPI::addWindowDecoration(g_pHandle, pWindow, makeShared<CLibGlassDeco>(pWindow));
+        }
+    }
+
+    if (!hasPopupDecoForWindow(pWindow)) {
+        bool popupEligible = (rule == EBuiltinGlassRule::OrionLegacy) || g_shm.hasPopupGlassPid(pid);
+        if (popupEligible) {
+            HyprlandAPI::addWindowDecoration(g_pHandle, pWindow, makeShared<CLibGlassPopupDeco>(pWindow));
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
-// Layer-Surface Overlay Rule: `omarchy-osd` (RENDER_POST_WINDOWS)
+// Layer-Surface Overlay Rules: `omarchy-osd` + Quickshell Widgets/Popups/Toasts
 // -----------------------------------------------------------------------------
-static void queueOsdGlassForMonitor(PHLMONITOR pMonitor) {
+static std::vector<CBox> g_lastShellGlassBoxes;
+
+static bool isQuickshellGlassOverlay(const std::string& ns, float& outBaseAlpha, bool& outClipToInput) {
+    outClipToInput = false;
+    if (ns == "omarchy-keyboard-panel") {
+        outBaseAlpha = 0.14f;
+        return true;
+    }
+    if (ns == "omarchy-notifications") {
+        outBaseAlpha   = 0.16f;
+        outClipToInput = true;
+        return true;
+    }
+    if (ns == "omarchy-menu" || ns == "omarchy-clipboard" || ns == "omarchy-emojis"
+        || ns == "omarchy-dock-apps" || ns == "omarchy-reminders" || ns == "omarchy-network-qr"
+        || ns == "omarchy-speed-test" || ns == "omarchy-disk-speedtest" || ns == "omarchy-network-speedtest") {
+        outBaseAlpha = 0.16f;
+        return true;
+    }
+    if (ns == "omarchy-polkit") {
+        outBaseAlpha = 0.18f;
+        return true;
+    }
+    return false;
+}
+
+static bool computeOverlayGlassCanvas(PHLLS ls, PHLMONITOR pMonitor, bool clipToInput, CBox& outWorldCanvas, CBox& outSurfBox) {
+    outSurfBox = ls->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+    if (outSurfBox.width <= 4.0 || outSurfBox.height <= 4.0)
+        return false;
+
+    if (!clipToInput) {
+        outWorldCanvas = outSurfBox;
+        return true;
+    }
+
+    auto surfRes = ls->resource();
+    if (!surfRes)
+        return false;
+
+    CRegion inputReg = surfRes->m_current.effectiveInputRegion();
+    if (inputReg.empty())
+        return false;
+
+    CBox ext = inputReg.getExtents();
+    if (ext.width <= 1.0 || ext.height <= 1.0)
+        return false;
+
+    constexpr double pad = 44.0;
+    const double     mx0 = pMonitor->m_position.x;
+    const double     my0 = pMonitor->m_position.y;
+    const double     mx1 = mx0 + pMonitor->m_size.x;
+    const double     my1 = my0 + pMonitor->m_size.y;
+
+    const double cx0 = std::max(mx0, outSurfBox.x + ext.x - pad);
+    const double cy0 = std::max(my0, outSurfBox.y + ext.y - pad);
+    const double cx1 = std::min(mx1, outSurfBox.x + ext.x + ext.width + pad);
+    const double cy1 = std::min(my1, outSurfBox.y + ext.y + ext.height + pad);
+    if (cx1 - cx0 <= 4.0 || cy1 - cy0 <= 4.0)
+        return false;
+
+    outWorldCanvas = {cx0, cy0, cx1 - cx0, cy1 - cy0};
+    return true;
+}
+
+static void queueShellWidgetGlassForMonitor(Render::CRenderContext& ctx, PHLMONITOR pMonitor) {
+    if (!pMonitor || !g_pHyprRenderer)
+        return;
+
+    const double mx0 = pMonitor->m_position.x;
+    const double my0 = pMonitor->m_position.y;
+    const double mx1 = mx0 + pMonitor->m_size.x;
+    const double my1 = my0 + pMonitor->m_size.y;
+
+    // 1. Alpha-masked Quickshell Overlay Layer Surfaces (panels, toasts, menu, clipboard, emojis, polkit)
+    for (size_t layerIdx : {size_t{2}, size_t{3}}) {
+        for (const auto& lsRef : pMonitor->m_layerSurfaceLayers[layerIdx]) {
+            auto ls = lsRef.lock();
+            if (!ls || !ls->mapped())
+                continue;
+
+            float baseAlpha   = 0.14f;
+            bool  clipToInput = false;
+            if (!isQuickshellGlassOverlay(ls->m_namespace, baseAlpha, clipToInput))
+                continue;
+
+            auto surfRes = ls->resource();
+            if (!surfRes || !surfRes->m_current.texture || surfRes->m_current.texture->m_texID == 0)
+                continue;
+
+            auto& fadeVar = ls->alpha().get(Desktop::View::LS_ALPHA_FADE);
+            float alpha   = fadeVar ? std::clamp(fadeVar->value(), 0.0f, 1.0f) : 1.0f;
+            if (alpha <= 0.001f)
+                continue;
+
+            CBox worldCanvas{};
+            CBox surfBox{};
+            if (!computeOverlayGlassCanvas(ls, pMonitor, clipToInput, worldCanvas, surfBox))
+                continue;
+
+            SMaskedGlassDrawSpec spec;
+            spec.monLocalCanvas = {worldCanvas.x - mx0, worldCanvas.y - my0, worldCanvas.width, worldCanvas.height};
+            spec.monLocalSurf   = {surfBox.x - mx0, surfBox.y - my0, surfBox.width, surfBox.height};
+            spec.monScale       = pMonitor->m_scale;
+            spec.opacity        = alpha;
+            spec.baseAlpha      = baseAlpha;
+            spec.blurSigma      = 5.8f;
+            spec.refractPx      = 9.5f;
+            spec.shadowStrength = 0.88f;
+            spec.adaptiveMax    = 0.28f;
+            spec.saturation     = 1.20f;
+            spec.tint[0]        = 0.0f;
+            spec.tint[1]        = 0.0f;
+            spec.tint[2]        = 0.0f;
+            spec.tint[3]        = 0.36f;
+            spec.surfTex        = surfRes->m_current.texture;
+
+            Render::IHyprRenderer::addPassElement(ctx, makeUnique<CLibGlassMaskedPassElement>(spec));
+        }
+    }
+
+    // 2. Quickshell xdg_popups parented to `omarchy-bar` or `omarchy-keyboard-panel`
+    //    (PopupCard = media/tray flyouts, dropdowns, bar & panel tooltips)
+    for (size_t layerIdx : {size_t{2}, size_t{3}}) {
+        for (const auto& lsRef : pMonitor->m_layerSurfaceLayers[layerIdx]) {
+            auto ls = lsRef.lock();
+            if (!ls || !ls->mapped() || !ls->popupHead() || ls->popupMappedTreeSize() == 0)
+                continue;
+            if (ls->m_namespace != "omarchy-bar" && ls->m_namespace != "omarchy-keyboard-panel")
+                continue;
+
+            auto head = ls->popupHead();
+            head->breadthfirst(
+                [&](SP<Desktop::View::CPopup> p, void*) {
+                    if (!p || p == head || p->inert() || !p->mapped())
+                        return;
+
+                    auto surfRes = p->resource();
+                    if (!surfRes || !surfRes->m_current.texture || surfRes->m_current.texture->m_texID == 0)
+                        return;
+
+                    CBox pbox{};
+                    if (auto lb = p->logicalBox(); lb && lb->width > 4.0 && lb->height > 4.0) {
+                        pbox = *lb;
+                    } else {
+                        Vector2D pos = p->coordsGlobal();
+                        Vector2D sz  = p->size();
+                        pbox         = {pos.x, pos.y, sz.x, sz.y};
+                    }
+                    if (pbox.width < 20.0 || pbox.height < 16.0)
+                        return;
+
+                    auto& fadeVar = p->alpha().get(Desktop::View::POPUP_ALPHA_FADE);
+                    float alpha   = fadeVar ? std::clamp(fadeVar->value(), 0.0f, 1.0f) : 1.0f;
+                    if (alpha <= 0.001f)
+                        return;
+
+                    const bool   compact = (pbox.height < 48.0);
+                    const double pad     = compact ? 16.0 : 28.0;
+
+                    const double cx0 = std::max(mx0, pbox.x - pad);
+                    const double cy0 = std::max(my0, pbox.y - pad);
+                    const double cx1 = std::min(mx1, pbox.x + pbox.width + pad);
+                    const double cy1 = std::min(my1, pbox.y + pbox.height + pad);
+                    if (cx1 - cx0 <= 4.0 || cy1 - cy0 <= 4.0)
+                        return;
+
+                    SMaskedGlassDrawSpec spec;
+                    spec.monLocalCanvas = {cx0 - mx0, cy0 - my0, cx1 - cx0, cy1 - cy0};
+                    spec.monLocalSurf   = {pbox.x - mx0, pbox.y - my0, pbox.width, pbox.height};
+                    spec.monScale       = pMonitor->m_scale;
+                    spec.opacity        = alpha;
+                    spec.baseAlpha      = compact ? 0.16f : 0.14f;
+                    spec.blurSigma      = compact ? 4.6f : 5.6f;
+                    spec.refractPx      = compact ? 5.5f : 9.5f;
+                    spec.shadowStrength = compact ? 0.68f : 0.88f;
+                    spec.adaptiveMax    = 0.28f;
+                    spec.saturation     = 1.20f;
+                    spec.tint[0]        = 0.0f;
+                    spec.tint[1]        = 0.0f;
+                    spec.tint[2]        = 0.0f;
+                    spec.tint[3]        = 0.36f;
+                    spec.surfTex        = surfRes->m_current.texture;
+
+                    Render::IHyprRenderer::addPassElement(ctx, makeUnique<CLibGlassMaskedPassElement>(spec));
+                },
+                nullptr);
+        }
+    }
+}
+
+static void queueOsdGlassForMonitor(Render::CRenderContext& ctx, PHLMONITOR pMonitor) {
     if (!pMonitor || !g_pHyprRenderer)
         return;
 
     for (size_t layerIdx : {size_t{3}, size_t{2}}) {
         for (const auto& lsRef : pMonitor->m_layerSurfaceLayers[layerIdx]) {
             auto ls = lsRef.lock();
-            if (!ls || !ls->m_mapped || ls->m_namespace != "omarchy-osd")
+            if (!ls || !ls->mapped() || ls->m_namespace != "omarchy-osd")
                 continue;
 
             auto& fadeVar = ls->alpha().get(Desktop::View::LS_ALPHA_FADE);
@@ -1339,7 +2191,7 @@ static void queueOsdGlassForMonitor(PHLMONITOR pMonitor) {
             spec.magFactor      = 0.008f;
             spec.rimEnabled     = 1.0f;
 
-            g_pHyprRenderer->addPassElement(makeUnique<CLibGlassPassElement>(spec));
+            Render::IHyprRenderer::addPassElement(ctx, makeUnique<CLibGlassPassElement>(spec));
         }
     }
 }
@@ -1377,15 +2229,14 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         attachIfEligible(pWindow);
     });
 
-    g_renderStageListener = Event::bus()->m_events.render.stage.listen([](eRenderStage stage) {
+    g_renderStageListener = Event::bus()->m_events.render.stage.listen([](Event::SRenderStageEvent ev) {
         if (g_unloading.load(std::memory_order_acquire))
             return;
-        if (stage != RENDER_POST_WINDOWS || !g_pHyprRenderer)
+        if (ev.stage != RENDER_POST_WINDOWS || !g_pHyprRenderer || !ev.monitor || !ev.context)
             return;
-        auto pMonitor = g_pHyprRenderer->m_renderData.pMonitor.lock();
-        if (!pMonitor)
-            return;
-        queueOsdGlassForMonitor(pMonitor);
+        auto& ctx = ev.context->get();
+        queueShellWidgetGlassForMonitor(ctx, ev.monitor);
+        queueOsdGlassForMonitor(ctx, ev.monitor);
     });
 
     g_renderPreListener = Event::bus()->m_events.render.pre.listen([](PHLMONITOR pMonitor) {
@@ -1395,8 +2246,9 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         // Auto-attach to any mapped window whose PID dynamically activated a libglass SHM region
         if (Desktop::windowState()) {
             for (const auto& w : Desktop::windowState()->windows()) {
-                if (!w || !w->m_isMapped) continue;
-                if (g_shm.hasActivePid(static_cast<int32_t>(w->getPID()))) {
+                if (!w || !w->mapped()) continue;
+                const int32_t pid = static_cast<int32_t>(w->backend().pid());
+                if (g_shm.hasActivePid(pid) || g_shm.hasPopupGlassPid(pid)) {
                     attachIfEligible(w);
                 }
             }
@@ -1413,13 +2265,14 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         // 1. Expand damage around active glass windows (including workspace-sliding windows!)
         for (auto* d : g_decos) {
             auto win = d->window().lock();
-            if (!win || !win->m_isMapped)
+            if (!win || !win->mapped())
                 continue;
             if (win->m_monitor.lock() != pMonitor)
                 continue;
-            if (!win->m_pinned && win->m_workspace
+            if (!static_cast<bool>(win->m_state & Desktop::View::WINDOW_STATE_PINNED)
+                && win->m_workspace
                 && win->m_workspace != pMonitor->m_activeWorkspace
-                && !win->m_workspace->isVisible())
+                && !win->m_workspace->visible())
                 continue;
 
             CBox wbox = win->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
@@ -1427,7 +2280,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
             // Native SHM regions
             std::vector<LibGlassRegion> regions;
-            g_shm.collectNativeRegions(static_cast<int32_t>(win->getPID()),
+            g_shm.collectNativeRegions(static_cast<int32_t>(win->backend().pid()),
                                        static_cast<float>(wbox.width),
                                        static_cast<float>(wbox.height),
                                        regions);
@@ -1480,16 +2333,99 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             }
         }
 
-        // 2. Visible `omarchy-osd` layer-surface flyout on this monitor
+        // 2. Active & recently closed popup Liquid Glass bounds
+        for (auto* pd : g_popupDecos) {
+            auto win = pd->window().lock();
+            if (!win || !win->mapped())
+                continue;
+            if (win->m_monitor.lock() != pMonitor)
+                continue;
+
+            if (win->popupHead() && win->popupMappedTreeSize() > 0) {
+                Vector2D off  = windowRenderOffset(win);
+                auto     head = win->popupHead();
+                head->breadthfirst(
+                    [&](SP<Desktop::View::CPopup> p, void*) {
+                        if (!p || p == head || p->inert() || !p->mapped())
+                            return;
+                        CBox pbox{};
+                        if (auto lb = p->logicalBox(); lb && lb->width > 4.0 && lb->height > 4.0) {
+                            pbox = *lb;
+                        } else {
+                            Vector2D pos = p->coordsGlobal();
+                            Vector2D sz  = p->size();
+                            pbox         = {pos.x, pos.y, sz.x, sz.y};
+                        }
+                        if (pbox.width < 48.0 || pbox.height < 34.0)
+                            return;
+                        pbox.x += off.x;
+                        pbox.y += off.y;
+                        damageExpanded(pbox, 28.0);
+                    },
+                    nullptr);
+                for (const auto& prev : pd->lastWorldBoxes()) {
+                    damageExpanded(prev, 28.0);
+                }
+            } else if (!pd->lastWorldBoxes().empty()) {
+                for (const auto& prev : pd->lastWorldBoxes()) {
+                    damageExpanded(prev, 28.0);
+                }
+                pd->clearLastWorldBoxes();
+            }
+        }
+
+        // 3. Visible `omarchy-osd` + Quickshell widget/popup/toast layer-surface glass on this monitor
+        std::vector<CBox> curShellBoxes;
         for (size_t layerIdx : {size_t{3}, size_t{2}}) {
             for (const auto& lsRef : pMonitor->m_layerSurfaceLayers[layerIdx]) {
                 auto ls = lsRef.lock();
-                if (!ls || !ls->m_mapped || ls->m_namespace != "omarchy-osd")
+                if (!ls || !ls->mapped())
                     continue;
-                CBox lbox = ls->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
-                damageExpanded(lbox, 24.0);
+                if (ls->m_namespace == "omarchy-osd") {
+                    CBox lbox = ls->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+                    damageExpanded(lbox, 24.0);
+                    continue;
+                }
+
+                float baseAlpha   = 0.14f;
+                bool  clipToInput = false;
+                if (isQuickshellGlassOverlay(ls->m_namespace, baseAlpha, clipToInput)) {
+                    CBox worldCanvas{};
+                    CBox surfBox{};
+                    if (computeOverlayGlassCanvas(ls, pMonitor, clipToInput, worldCanvas, surfBox)) {
+                        damageExpanded(worldCanvas, 28.0);
+                        curShellBoxes.push_back(worldCanvas);
+                    }
+                }
+
+                if ((ls->m_namespace == "omarchy-bar" || ls->m_namespace == "omarchy-keyboard-panel")
+                    && ls->popupHead() && ls->popupMappedTreeSize() > 0) {
+                    auto head = ls->popupHead();
+                    head->breadthfirst(
+                        [&](SP<Desktop::View::CPopup> p, void*) {
+                            if (!p || p == head || p->inert() || !p->mapped())
+                                return;
+                            CBox pbox{};
+                            if (auto lb = p->logicalBox(); lb && lb->width > 4.0 && lb->height > 4.0) {
+                                pbox = *lb;
+                            } else {
+                                Vector2D pos = p->coordsGlobal();
+                                Vector2D sz  = p->size();
+                                pbox         = {pos.x, pos.y, sz.x, sz.y};
+                            }
+                            if (pbox.width < 20.0 || pbox.height < 16.0)
+                                return;
+                            damageExpanded(pbox, 32.0);
+                            curShellBoxes.push_back(pbox);
+                        },
+                        nullptr);
+                }
             }
         }
+        for (const auto& prev : g_lastShellGlassBoxes) {
+            damageExpanded(prev, 32.0);
+        }
+        g_lastShellGlassBoxes = std::move(curShellBoxes);
     });
 
     return {
@@ -1513,13 +2449,24 @@ APICALL EXPORT void PLUGIN_EXIT() {
     }
     g_decos.clear();
 
+    auto popupDecosCopy = g_popupDecos;
+    for (auto* d : popupDecosCopy) {
+        HyprlandAPI::removeWindowDecoration(g_pHandle, d);
+    }
+    g_popupDecos.clear();
+
     // Purge any retained pass elements from CRenderPass BEFORE dlclose() unmaps our vtable
     if (g_pHyprRenderer) {
-        g_pHyprRenderer->m_renderPass.removeAllOfType("CLibGlassPassElement");
-        auto& curPass = g_pHyprRenderer->currentPass();
-        if (&curPass != &g_pHyprRenderer->m_renderPass)
+        auto& ctx = g_pHyprRenderer->context();
+        ctx.m_pass.removeAllOfType("CLibGlassPassElement");
+        ctx.m_pass.removeAllOfType("CLibGlassMaskedPassElement");
+        auto& curPass = Render::IHyprRenderer::currentPass(ctx);
+        if (&curPass != &ctx.m_pass) {
             curPass.removeAllOfType("CLibGlassPassElement");
+            curPass.removeAllOfType("CLibGlassMaskedPassElement");
+        }
     }
+    g_lastShellGlassBoxes.clear();
 
     if (Render::GL::g_pHyprOpenGL) {
         Render::GL::g_pHyprOpenGL->makeEGLCurrent();

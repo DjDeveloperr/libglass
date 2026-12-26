@@ -43,6 +43,7 @@ extern "C" {
 #define LIBGLASS_CAP_PER_CORNER_SDF  (1u << 1)
 #define LIBGLASS_CAP_MULTI_REGION    (1u << 2)
 #define LIBGLASS_CAP_WORKSPACE_SYNC  (1u << 3)
+#define LIBGLASS_CAP_POPUP_GLASS     (1u << 4)
 
 /* Region behavior flags */
 #define LIBGLASS_FLAG_ACTIVE         (1u << 0) /* Region is visible & rendered */
@@ -52,6 +53,7 @@ extern "C" {
 #define LIBGLASS_FLAG_NO_RIM         (1u << 4) /* Disable specular hairline rim */
 #define LIBGLASS_FLAG_MAGNIFY        (1u << 5) /* Subtle floating-lens optical magnification */
 #define LIBGLASS_FLAG_EDGE_EXPAND    (1u << 6) /* Tuck +2px on right edge (flush sidebar divider) */
+#define LIBGLASS_FLAG_POPUP_GLASS    (1u << 7) /* Render Liquid Glass behind xdg_popups of window */
 
 typedef enum LibGlassMaterial {
     LIBGLASS_MATERIAL_HUD     = 0, /* Floating HUD / launcher (Spotlight, command palette) */
