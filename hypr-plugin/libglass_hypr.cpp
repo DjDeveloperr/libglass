@@ -1023,6 +1023,7 @@ class CLibGlassPassElement : public IPassElement {
     bool needsPrecomputeBlur(Render::CRenderContext&) override { return false; }
     bool undiscardable(Render::CRenderContext&) override { return true; }
     bool disableSimplification(Render::CRenderContext&) override { return true; }
+    bool requiresFullDamage(Render::CRenderContext&) override { return true; }
     const char* passName() override { return "CLibGlassPassElement"; }
     ePassElementType type() override { return EK_CUSTOM; }
 
@@ -1238,6 +1239,7 @@ class CLibGlassMaskedPassElement : public IPassElement {
     bool needsPrecomputeBlur(Render::CRenderContext&) override { return false; }
     bool undiscardable(Render::CRenderContext&) override { return true; }
     bool disableSimplification(Render::CRenderContext&) override { return true; }
+    bool requiresFullDamage(Render::CRenderContext&) override { return true; }
     const char* passName() override { return "CLibGlassMaskedPassElement"; }
     ePassElementType type() override { return EK_CUSTOM; }
 
