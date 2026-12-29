@@ -23,6 +23,7 @@
 // =============================================================================
 
 #include "libglass.h"
+#include "glass_damage.hpp"
 
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/Compositor.hpp>
@@ -35,6 +36,7 @@
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/render/Renderer.hpp>
+#include <hyprland/src/render/WindowRenderPresentation.hpp>
 #include <hyprland/src/render/OpenGL.hpp>
 #include <hyprland/src/render/gl/GLFramebuffer.hpp>
 #include <hyprland/src/render/pass/PassElement.hpp>
@@ -1039,6 +1041,11 @@ class CLibGlassPassElement : public IPassElement {
         if (m_spec.opacity <= 0.001f || m_spec.glassW <= 1.0f || m_spec.glassH <= 1.0f)
             return {};
 
+        // Custom passes bypass Hyprland's usual damage culling. Check the
+        // actual repaint here too, including any buffer-age repair damage.
+        if (!GlassDamage::intersects(ctx.m_data.damage, GlassDamage::pixels(m_spec.monLocalCanvas, m_spec.monScale)))
+            return {};
+
         auto fb = ctx.m_data.currentFB;
         if (!fb)
             return {};
@@ -1255,6 +1262,11 @@ class CLibGlassMaskedPassElement : public IPassElement {
         if (!m_spec.surfTex || m_spec.surfTex->m_texID == 0 || m_spec.opacity <= 0.001f)
             return {};
         if (m_spec.monLocalSurf.width <= 1.0 || m_spec.monLocalSurf.height <= 1.0)
+            return {};
+
+        // Custom passes bypass Hyprland's usual damage culling. Check the
+        // actual repaint here too, including any buffer-age repair damage.
+        if (!GlassDamage::intersects(ctx.m_data.damage, GlassDamage::pixels(m_spec.monLocalCanvas, m_spec.monScale)))
             return {};
 
         auto fb = ctx.m_data.currentFB;
@@ -1477,6 +1489,13 @@ static Vector2D windowRenderOffset(PHLWINDOW win) {
     return off;
 }
 
+static float glassWindowRadius(PHLWINDOW win, PHLMONITOR monitor, const CBox& box) {
+    if (box.width >= monitor->m_size.x - 1.0 && box.height >= monitor->m_size.y - 1.0)
+        return 0.0f;
+    const float radius = win->presentation().rounding();
+    return radius <= 0.5f ? 12.0f : radius;
+}
+
 static bool computeOrionLegacyWorldBox(PHLWINDOW win, CBox& outBox, bool& outIsDark) {
     if (!win || !win->mapped()) return false;
     CBox wbox = win->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
@@ -1551,10 +1570,7 @@ class CLibGlassDeco : public IHyprWindowDecoration {
         Vector2D off      = windowRenderOffset(win);
         float    winAlpha = std::clamp(a, 0.0f, 1.0f);
         bool     isActive = Desktop::focusState() && Desktop::focusState()->isWindowActive(win);
-        float    winRad   = win->presentation().rounding();
-        bool     fullBleed = (wbox.width >= pMonitor->m_size.x - 1.0 && wbox.height >= pMonitor->m_size.y - 1.0);
-        if (winRad <= 0.5f && !fullBleed)
-            winRad = 12.0f;
+        float    winRad   = glassWindowRadius(win, pMonitor, wbox);
 
         // 1. Native libglass SHM regions (highest priority — any app!)
         std::vector<LibGlassRegion> regions;
@@ -1563,7 +1579,6 @@ class CLibGlassDeco : public IHyprWindowDecoration {
                                    static_cast<float>(wbox.height),
                                    regions);
         if (!regions.empty()) {
-            m_lastWorldBoxes.clear();
             for (const auto& reg : regions) {
                 float pad     = std::max(reg.canvas_pad, 0.0f);
                 bool  hasShad = ((reg.flags & LIBGLASS_FLAG_SHADOW) != 0u) && (reg.shadow_strength > 0.001f);
@@ -1596,8 +1611,6 @@ class CLibGlassDeco : public IHyprWindowDecoration {
                     glassY      = 0.0f;
                 }
 
-                m_lastWorldBoxes.push_back(canvasWorld);
-
                 SGlassDrawSpec spec;
                 spec.monLocalCanvas = {
                     canvasWorld.x - pMonitor->m_position.x,
@@ -1611,7 +1624,7 @@ class CLibGlassDeco : public IHyprWindowDecoration {
                 spec.glassW   = static_cast<float>(rw);
                 spec.glassH   = static_cast<float>(rh);
                 for (int c = 0; c < 4; ++c) {
-                    spec.radii[c] = (reg.radii[c] < 0.0f) ? (fullBleed ? 0.0f : winRad) : reg.radii[c];
+                    spec.radii[c] = (reg.radii[c] < 0.0f) ? winRad : reg.radii[c];
                 }
                 spec.shapeN         = (reg.shape_n > 0.5f) ? reg.shape_n : 2.32f;
                 spec.opacity        = std::clamp(reg.opacity * winAlpha, 0.0f, 1.0f);
@@ -1645,10 +1658,8 @@ class CLibGlassDeco : public IHyprWindowDecoration {
             CBox sideWorld{};
             bool isDark = true;
             if (!computeOrionLegacyWorldBox(win, sideWorld, isDark)) {
-                m_lastWorldBoxes.clear();
                 return;
             }
-            m_lastWorldBoxes = {sideWorld};
 
             SGlassDrawSpec spec;
             spec.monLocalCanvas = {
@@ -1663,7 +1674,7 @@ class CLibGlassDeco : public IHyprWindowDecoration {
             spec.glassW   = static_cast<float>(sideWorld.width);
             spec.glassH   = static_cast<float>(sideWorld.height);
             // Rounded outer left corners, flush square inner divider edge
-            float r       = fullBleed ? 0.0f : winRad;
+            float r       = winRad;
             spec.radii[0] = r;
             spec.radii[1] = 0.0f;
             spec.radii[2] = 0.0f;
@@ -1701,7 +1712,6 @@ class CLibGlassDeco : public IHyprWindowDecoration {
 
         if (rule == EBuiltinGlassRule::Foot || rule == EBuiltinGlassRule::Lyra) {
             CBox worldBox    = {wbox.x + off.x, wbox.y + off.y, wbox.width, wbox.height};
-            m_lastWorldBoxes = {worldBox};
 
             SGlassDrawSpec spec;
             spec.monLocalCanvas = {
@@ -1715,7 +1725,7 @@ class CLibGlassDeco : public IHyprWindowDecoration {
             spec.glassY   = 0.0f;
             spec.glassW   = static_cast<float>(worldBox.width);
             spec.glassH   = static_cast<float>(worldBox.height);
-            float r       = fullBleed ? 0.0f : winRad;
+            float r       = winRad;
             spec.radii[0] = spec.radii[1] = spec.radii[2] = spec.radii[3] = r;
             spec.shapeN         = 2.32f;
             spec.opacity        = winAlpha;
@@ -1748,17 +1758,12 @@ class CLibGlassDeco : public IHyprWindowDecoration {
             Render::IHyprRenderer::addPassElement(ctx, makeUnique<CLibGlassPassElement>(spec));
             return;
         }
-
-        m_lastWorldBoxes.clear();
     }
 
-    PHLWINDOWREF             window() const { return m_pWindow; }
-    const std::vector<CBox>& lastWorldBoxes() const { return m_lastWorldBoxes; }
-    void                     clearLastWorldBoxes() { m_lastWorldBoxes.clear(); }
+    PHLWINDOWREF window() const { return m_pWindow; }
 
   private:
-    PHLWINDOWREF      m_pWindow;
-    std::vector<CBox> m_lastWorldBoxes;
+    PHLWINDOWREF m_pWindow;
 };
 
 // -----------------------------------------------------------------------------
@@ -1803,7 +1808,6 @@ class CLibGlassPopupDeco : public IHyprWindowDecoration {
         auto win = m_pWindow.lock();
         if (!win || !pMonitor || !win->mapped() || !g_pHyprRenderer
             || !win->popupHead() || win->popupMappedTreeSize() == 0) {
-            m_lastWorldBoxes.clear();
             return;
         }
 
@@ -1814,13 +1818,11 @@ class CLibGlassPopupDeco : public IHyprWindowDecoration {
             isLight = false;
         }
         if (!enabled) {
-            m_lastWorldBoxes.clear();
             return;
         }
 
         Vector2D off      = windowRenderOffset(win);
         float    winAlpha = std::clamp(a, 0.0f, 1.0f);
-        m_lastWorldBoxes.clear();
 
         auto head = win->popupHead();
         head->breadthfirst(
@@ -1863,9 +1865,6 @@ class CLibGlassPopupDeco : public IHyprWindowDecoration {
                 if (cx1 - cx0 <= 4.0 || cy1 - cy0 <= 4.0)
                     return;
 
-                CBox canvasWorld = {cx0, cy0, cx1 - cx0, cy1 - cy0};
-                m_lastWorldBoxes.push_back(canvasWorld);
-
                 SGlassDrawSpec spec;
                 spec.monLocalCanvas = {cx0 - mx0, cy0 - my0, cx1 - cx0, cy1 - cy0};
                 spec.monScale       = pMonitor->m_scale;
@@ -1897,13 +1896,10 @@ class CLibGlassPopupDeco : public IHyprWindowDecoration {
             nullptr);
     }
 
-    PHLWINDOWREF             window() const { return m_pWindow; }
-    const std::vector<CBox>& lastWorldBoxes() const { return m_lastWorldBoxes; }
-    void                     clearLastWorldBoxes() { m_lastWorldBoxes.clear(); }
+    PHLWINDOWREF window() const { return m_pWindow; }
 
   private:
-    PHLWINDOWREF      m_pWindow;
-    std::vector<CBox> m_lastWorldBoxes;
+    PHLWINDOWREF m_pWindow;
 };
 
 static bool hasPopupDecoForWindow(PHLWINDOW pWindow) {
@@ -1947,8 +1943,6 @@ static void attachIfEligible(PHLWINDOW pWindow) {
 // -----------------------------------------------------------------------------
 // Layer-Surface Overlay Rules: `omarchy-osd` + Quickshell Widgets/Popups/Toasts
 // -----------------------------------------------------------------------------
-static std::vector<CBox> g_lastShellGlassBoxes;
-
 static bool isQuickshellGlassOverlay(const std::string& ns, float& outBaseAlpha, bool& outClipToInput) {
     outClipToInput = false;
     if (ns == "omarchy-keyboard-panel") {
@@ -2203,6 +2197,8 @@ static void queueOsdGlassForMonitor(Render::CRenderContext& ctx, PHLMONITOR pMon
 // -----------------------------------------------------------------------------
 static CHyprSignalListener g_winOpenListener;
 static CHyprSignalListener g_winClassListener;
+static CHyprSignalListener g_monitorRemovedListener;
+static std::unordered_map<MONITORID, GlassDamage::History> g_damageHistory;
 static CHyprSignalListener g_renderPreListener;
 static CHyprSignalListener g_renderStageListener;
 
@@ -2241,9 +2237,18 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         queueOsdGlassForMonitor(ctx, ev.monitor);
     });
 
+    g_monitorRemovedListener = Event::bus()->m_events.monitor.removed.listen([](PHLMONITOR monitor) {
+        g_damageHistory.erase(monitor->m_id);
+    });
+
     g_renderPreListener = Event::bus()->m_events.render.pre.listen([](PHLMONITOR pMonitor) {
         if (g_unloading.load(std::memory_order_acquire) || !pMonitor || !g_pHyprRenderer)
             return;
+
+        // Age 1 selects current damage only. Take this before any glass
+        // invalidations, and still check for SHM changes on an empty frame.
+        const CRegion originalDamage = pMonitor->m_damage.getBufferDamage(1);
+        auto& history = g_damageHistory[pMonitor->m_id];
 
         // Auto-attach to any mapped window whose PID dynamically activated a libglass SHM region
         if (Desktop::windowState()) {
@@ -2256,20 +2261,10 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             }
         }
 
-        if (!pMonitor->m_damage.hasChanged())
-            return;
-
-        auto damageExpanded = [](const CBox& b, double pad) {
-            CBox exp = {b.x - pad, b.y - pad, b.width + pad * 2.0, b.height + pad * 2.0};
-            g_pHyprRenderer->damageBox(exp, true);
-        };
-
-        // 1. Expand damage around active glass windows (including workspace-sliding windows!)
+        // 1. Window glass, including workspace slides and focus/opacity changes.
         for (auto* d : g_decos) {
             auto win = d->window().lock();
-            if (!win || !win->mapped())
-                continue;
-            if (win->m_monitor.lock() != pMonitor)
+            if (!win || !win->mapped() || win->isHidden() || win->m_monitor.lock() != pMonitor)
                 continue;
             if (!static_cast<bool>(win->m_state & Desktop::View::WINDOW_STATE_PINNED)
                 && win->m_workspace
@@ -2277,10 +2272,15 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                 && !win->m_workspace->visible())
                 continue;
 
-            CBox wbox = win->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
-            Vector2D off = windowRenderOffset(win);
+            const CBox wbox = win->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+            const auto presentation = win->presentation().renderPresentation();
+            if (wbox.width <= 4.0 || wbox.height <= 4.0 || !presentation.alphaVisible)
+                continue;
+            const auto off = windowRenderOffset(win);
+            const float alpha = presentation.alpha * presentation.fadeAlpha * presentation.workspaceAlpha;
+            const bool focused = Desktop::focusState() && Desktop::focusState()->isWindowActive(win);
+            const float rounding = glassWindowRadius(win, pMonitor, wbox);
 
-            // Native SHM regions
             std::vector<LibGlassRegion> regions;
             g_shm.collectNativeRegions(static_cast<int32_t>(win->backend().pid()),
                                        static_cast<float>(wbox.width),
@@ -2288,50 +2288,28 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                                        regions);
             if (!regions.empty()) {
                 for (const auto& reg : regions) {
-                    double pad = std::max(static_cast<double>(reg.canvas_pad), 28.0);
-                    CBox box   = {wbox.x + off.x + reg.x, wbox.y + off.y + reg.y, reg.w, reg.h};
-                    damageExpanded(box, pad);
-                }
-                for (const auto& prev : d->lastWorldBoxes()) {
-                    damageExpanded(prev, 24.0);
+                    CBox box = {wbox.x + off.x + reg.x, wbox.y + off.y + reg.y, reg.w, reg.h};
+                    if (reg.flags & LIBGLASS_FLAG_EDGE_EXPAND)
+                        box.w = std::min(box.w + 2.0, std::max(0.0, wbox.width - reg.x));
+                    const bool inheritsRadius = std::ranges::any_of(reg.radii, [](float r) { return r < 0.0f; });
+                    history.add({box, GlassDamage::samplingMargin(reg), reg, alpha, inheritsRadius ? rounding : 0.0f,
+                                 focused && (reg.flags & LIBGLASS_FLAG_FOCUS_RIM)});
                 }
                 continue;
             }
 
-            // Legacy Orion sidebar
-            auto rule = classifyBuiltinRule(win);
+            const auto rule = classifyBuiltinRule(win);
             if (rule == EBuiltinGlassRule::OrionLegacy) {
                 CBox sideWorld{};
                 bool isDark = true;
                 if (computeOrionLegacyWorldBox(win, sideWorld, isDark)) {
-                    damageExpanded(sideWorld, 22.0);
-                    for (const auto& prev : d->lastWorldBoxes()) {
-                        if (std::fabs(prev.x - sideWorld.x) > 0.5 || std::fabs(prev.y - sideWorld.y) > 0.5) {
-                            damageExpanded(prev, 22.0);
-                        }
-                    }
-                } else if (!d->lastWorldBoxes().empty()) {
-                    for (const auto& prev : d->lastWorldBoxes()) {
-                        damageExpanded(prev, 22.0);
-                    }
-                    d->clearLastWorldBoxes();
+                    LibGlassRegion legacy{};
+                    legacy.flags = isDark ? 0u : LIBGLASS_FLAG_LIGHT;
+                    history.add({sideWorld, 22.0, legacy, alpha, rounding, focused});
                 }
-                continue;
-            }
-
-            // Built-in foot / lyra windows
-            if (rule == EBuiltinGlassRule::Foot || rule == EBuiltinGlassRule::Lyra) {
+            } else if (rule == EBuiltinGlassRule::Foot || rule == EBuiltinGlassRule::Lyra) {
                 CBox cur = {wbox.x + off.x, wbox.y + off.y, wbox.width, wbox.height};
-                damageExpanded(cur, 28.0);
-                continue;
-            }
-
-            // Previously active SHM window just hid its glass regions — flush old damage cleanly
-            if (!d->lastWorldBoxes().empty()) {
-                for (const auto& prev : d->lastWorldBoxes()) {
-                    damageExpanded(prev, 24.0);
-                }
-                d->clearLastWorldBoxes();
+                history.add({cur, 28.0, {}, alpha, rounding, focused});
             }
         }
 
@@ -2343,6 +2321,10 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             if (win->m_monitor.lock() != pMonitor)
                 continue;
 
+            bool isLight = false;
+            if (!g_shm.hasPopupGlassPid(static_cast<int32_t>(win->backend().pid()), &isLight)
+                && classifyBuiltinRule(win) != EBuiltinGlassRule::OrionLegacy)
+                continue;
             if (win->popupHead() && win->popupMappedTreeSize() > 0) {
                 Vector2D off  = windowRenderOffset(win);
                 auto     head = win->popupHead();
@@ -2362,30 +2344,26 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                             return;
                         pbox.x += off.x;
                         pbox.y += off.y;
-                        damageExpanded(pbox, 28.0);
+                        auto& fade = p->alpha().get(Desktop::View::POPUP_ALPHA_FADE);
+                        LibGlassRegion popup{};
+                        popup.flags = isLight ? LIBGLASS_FLAG_LIGHT : 0u;
+                        history.add({pbox, 28.0, popup, fade ? fade->value() : 1.0f});
                     },
                     nullptr);
-                for (const auto& prev : pd->lastWorldBoxes()) {
-                    damageExpanded(prev, 28.0);
-                }
-            } else if (!pd->lastWorldBoxes().empty()) {
-                for (const auto& prev : pd->lastWorldBoxes()) {
-                    damageExpanded(prev, 28.0);
-                }
-                pd->clearLastWorldBoxes();
             }
         }
 
         // 3. Visible `omarchy-osd` + Quickshell widget/popup/toast layer-surface glass on this monitor
-        std::vector<CBox> curShellBoxes;
         for (size_t layerIdx : {size_t{3}, size_t{2}}) {
             for (const auto& lsRef : pMonitor->m_layerSurfaceLayers[layerIdx]) {
                 auto ls = lsRef.lock();
                 if (!ls || !ls->mapped())
                     continue;
+                auto& fade = ls->alpha().get(Desktop::View::LS_ALPHA_FADE);
+                const float alpha = fade ? fade->value() : 1.0f;
                 if (ls->m_namespace == "omarchy-osd") {
                     CBox lbox = ls->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
-                    damageExpanded(lbox, 24.0);
+                    history.add({lbox, 24.0, {}, alpha});
                     continue;
                 }
 
@@ -2395,8 +2373,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                     CBox worldCanvas{};
                     CBox surfBox{};
                     if (computeOverlayGlassCanvas(ls, pMonitor, clipToInput, worldCanvas, surfBox)) {
-                        damageExpanded(worldCanvas, 28.0);
-                        curShellBoxes.push_back(worldCanvas);
+                        history.add({worldCanvas, 28.0, {}, alpha});
                     }
                 }
 
@@ -2417,17 +2394,17 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                             }
                             if (pbox.width < 20.0 || pbox.height < 16.0)
                                 return;
-                            damageExpanded(pbox, 32.0);
-                            curShellBoxes.push_back(pbox);
+                            auto& popupFade = p->alpha().get(Desktop::View::POPUP_ALPHA_FADE);
+                            history.add({pbox, 32.0, {}, popupFade ? popupFade->value() : 1.0f});
                         },
                         nullptr);
                 }
             }
         }
-        for (const auto& prev : g_lastShellGlassBoxes) {
-            damageExpanded(prev, 32.0);
-        }
-        g_lastShellGlassBoxes = std::move(curShellBoxes);
+        // Apply once, only to this monitor, without scheduling another frame.
+        const auto extra = history.finish(originalDamage, pMonitor->m_position, pMonitor->m_scale);
+        if (!extra.empty())
+            pMonitor->m_damage.damage(extra);
     });
 
     return {
@@ -2443,6 +2420,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
     g_winOpenListener.reset();
     g_winClassListener.reset();
     g_renderPreListener.reset();
+    g_monitorRemovedListener.reset();
     g_renderStageListener.reset();
 
     auto decosCopy = g_decos;
@@ -2468,7 +2446,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
             curPass.removeAllOfType("CLibGlassMaskedPassElement");
         }
     }
-    g_lastShellGlassBoxes.clear();
+    g_damageHistory.clear();
 
     if (Render::GL::g_pHyprOpenGL) {
         Render::GL::g_pHyprOpenGL->makeEGLCurrent();

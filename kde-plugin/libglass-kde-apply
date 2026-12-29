@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# libglass-kde-apply — Configure KDE Plasma 6 to use the libglass Liquid Glass DE suite:
+#   - Enables KWin `libglass` compositor effect (and disables stock blur to avoid conflicts)
+#   - Sets `org.kde.libglass` KDecoration3 macOS unified titlebar + left traffic lights (XIA)
+#   - Applies `libglass-aurora` Plasma desktop theme for Liquid Glass taskbar/panels & popups
+#   - Merges KWin borderless rules for our CSD apps (Activity Monitor, Passwords, Cirrus, Spotlight, Lyra)
+#
+# Usage:
+#   libglass-kde-apply apply [--corner-radius 14] [--titlebar-height 36]
+#   libglass-kde-apply status
+#   libglass-kde-apply revert
+
+set -euo pipefail
+
+CMD="${1:-apply}"
+shift || true
+
+CORNER_RADIUS="14"
+TITLEBAR_HEIGHT="32"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --corner-radius)   CORNER_RADIUS="${2:?missing value}"; shift 2 ;;
+    --titlebar-height) TITLEBAR_HEIGHT="${2:?missing value}"; shift 2 ;;
+    *) echo "Unknown option: $1" >&2; exit 1 ;;
+  esac
+done
+
+KWRITE="$(command -v kwriteconfig6 || true)"
+KREAD="$(command -v kreadconfig6 || true)"
+QDBUS="$(command -v qdbus6 || command -v qdbus || true)"
+
+if [[ -z "$KWRITE" || -z "$KREAD" ]]; then
+  echo "error: kwriteconfig6 / kreadconfig6 not found (install kf6 kconfig)" >&2
+  exit 1
+fi
+
+apply_rules() {
+  local rules_file="${XDG_CONFIG_HOME:-$HOME/.config}/kwinrulesrc"
+  local rule_id="libglass-csd-apps"
+  mkdir -p "$(dirname "$rules_file")"
+  touch "$rules_file"
+
+  if ! grep -q "^\[${rule_id}\]" "$rules_file" 2>/dev/null; then
+    local existing_rules
+    existing_rules="$("$KREAD" --file kwinrulesrc --group General --key rules || true)"
+    local new_rules
+    if [[ -z "$existing_rules" ]]; then
+      new_rules="$rule_id"
+    elif [[ ",$existing_rules," != *",$rule_id,"* ]]; then
+      new_rules="${existing_rules},${rule_id}"
+    else
+      new_rules="$existing_rules"
+    fi
+    local count
+    count="$(awk -F',' '{print NF}' <<< "$new_rules")"
+    "$KWRITE" --file kwinrulesrc --group General --key count "$count"
+    "$KWRITE" --file kwinrulesrc --group General --key rules "$new_rules"
+  fi
+
+  "$KWRITE" --file kwinrulesrc --group "$rule_id" --key Description "Liquid Glass CSD Apps (No Duplicate Titlebar)"
+  "$KWRITE" --file kwinrulesrc --group "$rule_id" --key noborder --type bool true
+  "$KWRITE" --file kwinrulesrc --group "$rule_id" --key noborderrule 2
+  "$KWRITE" --file kwinrulesrc --group "$rule_id" --key wmclass "(activity-monitor|passwords|cirrus|spotlight|lyra|orion)"
+  "$KWRITE" --file kwinrulesrc --group "$rule_id" --key wmclasscomplete --type bool false
+  "$KWRITE" --file kwinrulesrc --group "$rule_id" --key wmclassmatch 3
+}
+
+reload_kwin() {
+  if [[ -n "$QDBUS" ]] && "$QDBUS" org.kde.KWin /KWin >/dev/null 2>&1; then
+    "$QDBUS" org.kde.KWin /KWin reconfigure >/dev/null 2>&1 || true
+  fi
+}
+
+case "$CMD" in
+  apply)
+    # 1. Enable libglass KWin effect & disable stock KWin blur (exclusiveGroup=blur)
+    "$KWRITE" --file kwinrc --group Plugins --key blurEnabled --type bool false
+    "$KWRITE" --file kwinrc --group Plugins --key libglassEnabled --type bool true
+
+    # 2. Configure Effect-libglass optics & macOS continuous corners
+    "$KWRITE" --file kwinrc --group Effect-libglass --key RoundWindows --type bool true
+    "$KWRITE" --file kwinrc --group Effect-libglass --key CornerRadius "$CORNER_RADIUS"
+    "$KWRITE" --file kwinrc --group Effect-libglass --key GlassPanels --type bool true
+    "$KWRITE" --file kwinrc --group Effect-libglass --key PanelCornerRadius "$CORNER_RADIUS"
+    "$KWRITE" --file kwinrc --group Effect-libglass --key BlurStrength "1.0"
+    "$KWRITE" --file kwinrc --group Effect-libglass --key FocusHairlineRim --type bool true
+    "$KWRITE" --file kwinrc --group Effect-libglass --key GlassBlurBehind --type bool true
+
+    # 3. Activate macOS Unified Liquid Glass KDecoration3 with left traffic lights (XIA)
+    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key library "org.kde.libglass"
+    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key theme "Liquid Glass"
+    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key BorderSize "None"
+    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key ButtonsOnLeft "XIA"
+    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key ButtonsOnRight ""
+    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key ShowToolTips --type bool false
+
+    "$KWRITE" --file kwinrc --group org.kde.libglass --key TitleBarHeight "$TITLEBAR_HEIGHT"
+    "$KWRITE" --file kwinrc --group org.kde.libglass --key GlassTitleBar --type bool false
+    "$KWRITE" --file kwinrc --group org.kde.libglass --key UnifiedTitleBar --type bool true
+
+    # 4. Activate Plasma Desktop Theme `libglass-aurora` (transparent panel & dialog shell)
+    "$KWRITE" --file plasmarc --group Theme --key name "libglass-aurora"
+
+    # 5. Keep our cupertino-kit / Rune CSD apps borderless (zero double titlebars)
+    apply_rules
+
+    reload_kwin
+    echo "Applied KDE Plasma 6 Liquid Glass suite (effect=libglass, decoration=org.kde.libglass, theme=libglass-aurora)."
+    ;;
+
+  status)
+    echo "libglassEnabled : $("$KREAD" --file kwinrc --group Plugins --key libglassEnabled || true)"
+    echo "blurEnabled     : $("$KREAD" --file kwinrc --group Plugins --key blurEnabled || true)"
+    echo "decoration      : $("$KREAD" --file kwinrc --group org.kde.kdecoration2 --key library || true)"
+    echo "buttonsLeft     : $("$KREAD" --file kwinrc --group org.kde.kdecoration2 --key ButtonsOnLeft || true)"
+    echo "plasmaTheme     : $("$KREAD" --file plasmarc --group Theme --key name || true)"
+    ;;
+
+  revert)
+    "$KWRITE" --file kwinrc --group Plugins --key libglassEnabled --type bool false
+    "$KWRITE" --file kwinrc --group Plugins --key blurEnabled --type bool true
+    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key library "org.kde.breeze"
+    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key theme "Breeze"
+    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key ButtonsOnLeft "M"
+    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key ButtonsOnRight "IAX"
+    "$KWRITE" --file plasmarc --group Theme --key name "breeze-dark"
+    reload_kwin
+    echo "Reverted KDE Plasma 6 to stock Breeze + KWin blur."
+    ;;
+
+  *)
+    echo "Usage: $0 [apply|status|revert]" >&2
+    exit 1
+    ;;
+esac

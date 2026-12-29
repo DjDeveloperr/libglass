@@ -290,7 +290,10 @@ static inline int libglass_alloc_slot(LibGlassClient* client, uint32_t surface_i
     for (uint32_t i = 0; i < LIBGLASS_MAX_REGIONS; ++i) {
         LibGlassRegion* r = &client->shm->regions[i];
         int32_t cur_pid = __atomic_load_n(&r->pid, __ATOMIC_ACQUIRE);
-        if (cur_pid != 0 && cur_pid != self_pid) {
+        if (cur_pid == self_pid) {
+            continue;
+        }
+        if (cur_pid != 0) {
             if (kill((pid_t)cur_pid, 0) == 0 || errno != ESRCH) {
                 continue;
             }

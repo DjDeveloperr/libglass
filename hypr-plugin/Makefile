@@ -7,7 +7,7 @@ INSTALL_DIR := $(HOME)/.local/lib/libglass
 
 all: $(TARGET)
 
-$(TARGET): libglass_hypr.cpp ../include/libglass.h
+$(TARGET): libglass_hypr.cpp glass_damage.hpp ../include/libglass.h
 	$(CXX) $(CXXFLAGS) -o $@ $< $(LDFLAGS)
 
 install: $(TARGET)

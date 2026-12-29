@@ -2,6 +2,7 @@
 **/*.rs.bk
 hypr-plugin/*.so
 hypr-plugin/*.o
+kde-plugin/build/
 tests/abi_test
 glass-demo.png
 .DS_Store

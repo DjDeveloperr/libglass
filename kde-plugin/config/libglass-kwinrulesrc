@@ -1,0 +1,12 @@
+# KWin Window Rules for Aurora Silicon / cupertino-kit Liquid Glass CSD apps.
+# Ensures our native macOS-chrome apps (Activity Monitor, Passwords, Cirrus,
+# Spotlight, Lyra) never receive duplicate server-side titlebars while standard
+# KDE/Qt/GTK/XWayland apps get the unified `org.kde.libglass` macOS titlebar.
+
+[libglass-csd-apps]
+Description=Liquid Glass CSD Apps (No Duplicate Titlebar)
+noborder=true
+noborderrule=2
+wmclass=(activity-monitor|passwords|cirrus|spotlight|lyra|orion)
+wmclasscomplete=false
+wmclassmatch=3

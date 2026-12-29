@@ -116,7 +116,8 @@ cargo run --release -p glass-demo -- --output glass-demo.png
 | Path | Description |
 | --- | --- |
 | `include/libglass.h` | Header-only C99 / C++20 SHM ABI & presets |
-| `hypr-plugin/libglass_hypr.cpp` | Unified Hyprland 0.56.2 GLES3 compositor engine |
+| `hypr-plugin/libglass_hypr.cpp` | Unified Hyprland GLES3 compositor engine |
+| `kde-plugin/` | KDE Plasma 6 / KWin Liquid Glass effect, macOS KDecoration3 traffic-light titlebar, Plasma glass theme & CLI |
 | `crates/libglass/` | Zero-GPU Rust client SDK & Omarchy theme loader |
 | `crates/libglass-ui/` | Reusable `wgpu` + `cosmic-text` Liquid Glass UI toolkit |
 | `examples/glass-demo/` | Offscreen Liquid Glass UI showcase |

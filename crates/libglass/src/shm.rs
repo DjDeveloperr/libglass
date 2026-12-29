@@ -379,7 +379,10 @@ impl GlassBridge {
 
         for (i, r) in shm.regions.iter().enumerate() {
             let cur_pid = r.pid.load(Ordering::Acquire);
-            if cur_pid != 0 && cur_pid != self_pid {
+            if cur_pid == self_pid {
+                continue;
+            }
+            if cur_pid != 0 {
                 let alive = unsafe { libc::kill(cur_pid, 0) == 0 }
                     || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
                 if alive {
@@ -549,6 +552,39 @@ impl Drop for GlassSurface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_pid_regions_keep_independent_slots() {
+        let name = format!("/libglass-multi-test-{}", std::process::id());
+        let bridge = GlassBridge::open_named(&name).expect("open test shm");
+        // Keep the mapping private to this test even if an assertion fails.
+        let cname = CString::new(name).unwrap();
+        assert_eq!(unsafe { libc::shm_unlink(cname.as_ptr()) }, 0);
+
+        let sidebar = GlassRegion::preset(Material::Sidebar, false)
+            .with_window_size(1000.0, 600.0)
+            .with_rect(0.0, 0.0, 200.0, 600.0);
+        let inspector = sidebar.with_rect(750.0, 0.0, 250.0, 600.0);
+        let left = bridge.alloc_slot(1).unwrap();
+        assert!(bridge.update_slot(left, 1, &sidebar));
+        let right = bridge.alloc_slot(2).unwrap();
+        assert_ne!(left, right);
+        assert!(bridge.update_slot(right, 2, &inspector));
+
+        assert_eq!(bridge.alloc_slot(1), Some(left));
+        assert_eq!(bridge.alloc_slot(2), Some(right));
+        assert_eq!(unsafe { (*bridge.ptr).regions[left].w }, sidebar.w);
+        bridge.set_slot_inactive(left);
+        let third = bridge.alloc_slot(3).unwrap();
+        assert_ne!(third, left);
+        assert_ne!(third, right);
+        bridge.clear_slot(left);
+        assert_eq!(bridge.alloc_slot(4), Some(left));
+        let raw = unsafe { &(*bridge.ptr).regions[right] };
+        assert_eq!(raw.surface_id.load(Ordering::Acquire), 2);
+        assert_eq!(raw.flags.load(Ordering::Acquire), inspector.flags);
+        assert_eq!(raw.x, inspector.x);
+    }
 
     #[test]
     fn shm_roundtrip_and_abi_size() {
