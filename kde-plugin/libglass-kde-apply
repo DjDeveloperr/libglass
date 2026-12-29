@@ -5,7 +5,9 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 
@@ -178,7 +180,8 @@ def changes(args, originals):
     if args.effect:
         set_key("kwinrc", "Plugins", "libglassEnabled", "true")
     if args.decoration:
-        for key, value in (("library", "org.kde.libglass"), ("ButtonsOnLeft", "XIA"), ("ButtonsOnRight", "")):
+        for key, value in (("library", "org.kde.libglass"), ("theme", "libglass"),
+                           ("ButtonsOnLeft", "XIA"), ("ButtonsOnRight", "")):
             set_key("kwinrc", DECO, key, value)
         if args.titlebar_height is not None:
             set_key("kwinrc", "org.kde.libglass", "TitleBarHeight", str(args.titlebar_height))
@@ -220,7 +223,7 @@ def recover_legacy(current):
         kw.set("Plugins", "libglassEnabled", "false")
     if kw.get(DECO, "library") == "org.kde.libglass":
         kw.set(DECO, "library", None)
-        for key, value in (("theme", "Liquid Glass"), ("ButtonsOnLeft", "XIA"),
+        for key, value in (("theme", "Liquid Glass"), ("theme", "libglass"), ("ButtonsOnLeft", "XIA"),
                            ("ButtonsOnRight", ""), ("BorderSize", "None"), ("ShowToolTips", "false")):
             if kw.get(DECO, key) == value:
                 kw.set(DECO, key, None)
@@ -250,6 +253,8 @@ def main():
         parser.set_defaults(**{part: part == "effect"})
     parser.add_argument("--corner-radius", type=int, choices=range(25))
     parser.add_argument("--titlebar-height", type=int, choices=range(26, 49))
+    parser.add_argument("--no-reload", action="store_true",
+                        help="Only edit config files without reloading KWin/Plasma via D-Bus")
     args = parser.parse_args()
     if not ROOT.is_absolute():
         parser.error("XDG_CONFIG_HOME must be absolute")
@@ -321,7 +326,43 @@ def main():
         raise
     if args.command == "revert":
         active.unlink()
-    print("Finished", args.command, "in", ROOT, "— sign out and back in to reload.")
+    reloaded = reload_live_session(args, target)
+    if reloaded:
+        print("Finished", args.command, "in", ROOT, "and reloaded KWin/Plasma live.")
+    else:
+        print("Finished", args.command, "in", ROOT, "— sign out and back in (or run: qdbus6 org.kde.KWin /KWin reconfigure).")
+
+
+def reload_live_session(args, target):
+    """Best-effort live KWin/Plasma reload when running inside a real KDE session."""
+    if getattr(args, "no_reload", False):
+        return False
+    if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        return False
+    qdbus = shutil.which("qdbus6") or shutil.which("qdbus-qt6") or shutil.which("qdbus")
+    if not qdbus:
+        return False
+
+    def run(cmd):
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            return r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    ok = run([qdbus, "org.kde.KWin", "/KWin", "reconfigure"])
+    if ok:
+        if args.command == "apply" and args.effect:
+            run([qdbus, "org.kde.KWin", "/Effects", "unloadEffect", "libglass"])
+            run([qdbus, "org.kde.KWin", "/Effects", "loadEffect", "libglass"])
+        elif args.command in ("revert", "recover-legacy"):
+            run([qdbus, "org.kde.KWin", "/Effects", "unloadEffect", "libglass"])
+
+    plasma_apply = shutil.which("plasma-apply-desktoptheme")
+    if plasma_apply and (args.command != "apply" or args.theme):
+        theme_name = Config(target.get("plasmarc")).get("Theme", "name") or "default"
+        run([plasma_apply, theme_name])
+    return ok
 
 
 if __name__ == "__main__":

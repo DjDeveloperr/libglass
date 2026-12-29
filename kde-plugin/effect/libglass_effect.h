@@ -31,6 +31,7 @@ public:
     void prePaintWindow(KWin::RenderView *, KWin::EffectWindow *, KWin::WindowPrePaintData &) override;
     bool drawWindow(const KWin::RenderTarget &, const KWin::RenderViewport &, KWin::EffectWindow *,
                     int, const KWin::Region &, KWin::WindowPaintData &) override;
+    void reconfigure(ReconfigureFlags flags) override;
 
 private:
     struct ScratchBuffer {
@@ -53,6 +54,7 @@ private:
     std::map<KWin::EffectWindow *, Backdrop> m_windows;
     std::unique_ptr<KWin::GLShader> m_blurShader, m_glassShader;
     int m_remainingPixels = 0;
+    int m_cornerRadius = 12;
     GLuint m_vao = 0;
     ScratchBuffer m_capture, m_temp, m_blurred;
 };

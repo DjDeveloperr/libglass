@@ -2,6 +2,8 @@
 #include "libglass_effect.h"
 #include "glass_shaders.h"
 
+#include <KConfigGroup>
+#include <KSharedConfig>
 #include <core/rendertarget.h>
 #include <core/renderviewport.h>
 #include <opengl/glframebuffer.h>
@@ -145,6 +147,7 @@ bool LibGlassEffect::initGL() {
 }
 
 LibGlassEffect::LibGlassEffect() {
+    reconfigure(ReconfigureAll);
     if (!initGL()) {
         qWarning("libglass: GL setup failed, keeping native window rendering");
         return;
@@ -164,6 +167,11 @@ LibGlassEffect::~LibGlassEffect() {
 bool LibGlassEffect::isActive() const {
     return !m_windows.empty() && !KWin::effects->isScreenLocked()
         && !KWin::effects->hasActiveFullScreenEffect();
+}
+
+void LibGlassEffect::reconfigure(ReconfigureFlags) {
+    KConfigGroup grp(KSharedConfig::openConfig(QStringLiteral("kwinrc")), QStringLiteral("Effect-libglass"));
+    m_cornerRadius = std::clamp(grp.readEntry("CornerRadius", 12), 0, 24);
 }
 
 void LibGlassEffect::refresh() {
@@ -331,7 +339,8 @@ void LibGlassEffect::render(const KWin::RenderTarget &target, const KWin::Render
     glEnable(GL_SCISSOR_TEST);
     KWin::ShaderBinder binder(m_glassShader.get());
     m_blurred.tex->bind();
-    for (auto &radius : r.radii) if (radius < 0) radius = 0;
+    const float winRadius = w->isFullScreen() ? 0.f : float(m_cornerRadius);
+    for (auto &radius : r.radii) if (radius < 0) radius = winRadius;
     if ((r.flags & LIBGLASS_FLAG_FOCUS_RIM) && w != KWin::effects->activeWindow()) r.spec_power *= .35f;
     auto &s = *m_glassShader;
     const auto visibleClient = canvas.intersected(client);

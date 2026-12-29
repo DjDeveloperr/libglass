@@ -49,17 +49,22 @@ choose_component() {
 }
 
 if (( interactive )); then
-  printf '%s\n' 'Libglass for KDE Plasma 6' '1  Install only' '2  Install and apply' \
-    '3  Build only' '4  Revert my settings' '5  Revert and uninstall system-wide' 'q  Quit'
+  printf '%s\n' 'Libglass for KDE Plasma 6' \
+    '1  Install and apply (live reload)' \
+    '2  Install files only (do not change KDE settings)' \
+    '3  Build only' \
+    '4  Revert my settings' \
+    '5  Revert and uninstall system-wide' \
+    'q  Quit'
   printf 'Choose an action [1] '
   read -r reply
   case "$reply" in
-    1|'') action=install ;; 2) action=apply ;; 3) action=build-only ;;
+    1|'') action=apply ;; 2) action=install ;; 3) action=build-only ;;
     4) action=revert ;; 5) action=uninstall ;; q|Q) exit 0 ;; *) exit 2 ;;
   esac
   if [[ $action != revert && $action != uninstall ]]; then
-    choose_component 'KWin effect for registered libglass clients' effect
-    choose_component 'Window decoration and left traffic lights' decoration
+    choose_component 'KWin effect for registered libglass clients (Spotlight, Cupertino apps)' effect
+    choose_component 'macOS traffic-light window decoration (KDecoration3)' decoration
     choose_component 'Aurora dark Plasma theme for panels and dialogs' theme
     choose_component 'Borderless rule for named CSD applications' rules
   fi
@@ -126,5 +131,8 @@ while IFS= read -r -d '' file; do
   "${admin[@]}" install -m "$mode" -- "$file" "$tmp"
   "${admin[@]}" mv -fT -- "$tmp" "$path"
 done < <(find "$stage/usr" -type f -print0)
-if [[ $action == apply ]]; then ./libglass-kde-apply apply "${options[@]}"; fi
-echo "Installed ${parts[*]}."
+if [[ $action == apply ]]; then
+  ./libglass-kde-apply apply "${options[@]}"
+else
+  echo "Installed ${parts[*]} (settings unchanged — run ./libglass-kde-apply apply ${options[*]} to activate)."
+fi
