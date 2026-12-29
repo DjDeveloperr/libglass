@@ -84,6 +84,7 @@ out vec4 fragColor;
 uniform sampler2D u_blur_tex;
 uniform vec2 u_buf_scale;      // (visW / allocW, visH / allocH)
 uniform vec2 u_canvas_size;    // visible capture size in logical px
+uniform vec4 u_clip_rect;      // client clip bounds in canvas-local logical px [x0, y0, x1, y1]
 uniform vec2 u_glass_pos;      // glass top-left in visible canvas (logical px)
 uniform vec2 u_glass_size;     // glass width, height (logical px)
 uniform vec4 u_radii;          // per-corner radii [tl, tr, br, bl] (logical px)
@@ -184,8 +185,8 @@ void main() {
         float d_tight  = sd_shape_4(shadow_rel_tight, half_size * 0.996, radii, u_shape_n);
         float sh_tight = exp(-max(d_tight, 0.0) * 0.25) * 0.14 * smoothstep(-1.0, 1.0, d);
 
-        float canvas_edge = min(min(px.x, u_canvas_size.x - px.x),
-                                min(px.y, u_canvas_size.y - px.y));
+        float canvas_edge = min(min(px.x - u_clip_rect.x, u_clip_rect.z - px.x),
+                                min(px.y - u_clip_rect.y, u_clip_rect.w - px.y));
         float edge_fade = smoothstep(0.0, 16.0, canvas_edge);
         shadow_alpha = clamp((sh_wide + sh_tight) * u_opacity * u_optics.z * edge_fade, 0.0, 0.34);
     }

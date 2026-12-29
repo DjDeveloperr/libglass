@@ -135,7 +135,7 @@ bool LibGlassEffect::initGL() {
                       "u_dir_texel", "u_sigma", "u_radius"}) {
         if (m_blurShader->uniformLocation(name) < 0) return false;
     }
-    for (auto name : {"u_blur_tex", "u_buf_scale", "u_canvas_size", "u_glass_pos", "u_glass_size",
+    for (auto name : {"u_blur_tex", "u_buf_scale", "u_canvas_size", "u_clip_rect", "u_glass_pos", "u_glass_size",
                       "u_radii", "u_shape_n", "u_opacity", "u_scale", "u_dpi_scale", "u_is_light",
                       "u_tint", "u_optics", "u_optics2", "u_flip_y"}) {
         if (m_glassShader->uniformLocation(name) < 0) return false;
@@ -334,9 +334,12 @@ void LibGlassEffect::render(const KWin::RenderTarget &target, const KWin::Render
     for (auto &radius : r.radii) if (radius < 0) radius = 0;
     if ((r.flags & LIBGLASS_FLAG_FOCUS_RIM) && w != KWin::effects->activeWindow()) r.spec_power *= .35f;
     auto &s = *m_glassShader;
+    const auto visibleClient = canvas.intersected(client);
     s.setUniform("u_blur_tex", 0);
     s.setUniform("u_buf_scale", uvSize(half, m_blurred));
     s.setUniform("u_canvas_size", QVector2D(canvas.width(), canvas.height()));
+    s.setUniform("u_clip_rect", QVector4D(visibleClient.x() - canvas.x(), visibleClient.y() - canvas.y(),
+                                          visibleClient.right() - canvas.x(), visibleClient.bottom() - canvas.y()));
     s.setUniform("u_glass_pos", QVector2D(client.x() + r.x - canvas.x(), client.y() + r.y - canvas.y()));
     s.setUniform("u_glass_size", QVector2D(r.w + ((r.flags & LIBGLASS_FLAG_EDGE_EXPAND) ? 2 : 0), r.h));
     s.setUniform("u_radii", QVector4D(r.radii[0], r.radii[1], r.radii[2], r.radii[3]));
