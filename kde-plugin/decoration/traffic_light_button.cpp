@@ -24,9 +24,7 @@ TrafficLightButton::TrafficLightButton(KDecoration3::DecorationButtonType type,
     : KDecoration3::DecorationButton(type, decoration, parent)
     , m_deco(decoration)
 {
-    const qreal diameter = 12.0;
-    const qreal hitSize  = 18.0;
-    Q_UNUSED(diameter);
+    const qreal hitSize  = 20.0;
     setGeometry(QRectF(0, 0, hitSize, hitSize));
 }
 
@@ -43,25 +41,9 @@ TrafficLightButton *TrafficLightButton::create(KDecoration3::DecorationButtonTyp
         return nullptr;
     }
 
-    switch (type) {
-    case KDecoration3::DecorationButtonType::Close:
-        if (!win->isCloseable()) return nullptr;
-        break;
-    case KDecoration3::DecorationButtonType::Minimize:
-        if (!win->isMinimizeable()) return nullptr;
-        break;
-    case KDecoration3::DecorationButtonType::Maximize:
-        if (!win->isMaximizeable()) return nullptr;
-        break;
-    case KDecoration3::DecorationButtonType::KeepAbove:
-    case KDecoration3::DecorationButtonType::KeepBelow:
-    case KDecoration3::DecorationButtonType::OnAllDesktops:
-    case KDecoration3::DecorationButtonType::Menu:
-        break;
-    default:
-        return nullptr;
-    }
-
+    // KDecoration tracks capability changes, action dispatch and visibility.
+    // A window can become maximizable after its initial configure.
+    if (type == KDecoration3::DecorationButtonType::Custom) return nullptr;
     return new TrafficLightButton(type, glassDeco, parent);
 }
 
@@ -81,7 +63,7 @@ void TrafficLightButton::hoverLeaveEvent(QHoverEvent *event) {
 
 void TrafficLightButton::paint(QPainter *painter, const QRectF &repaintArea) {
     Q_UNUSED(repaintArea);
-    if (!m_deco || !m_deco->window()) return;
+    if (!m_deco || !m_deco->window() || !isVisible() || type() == KDecoration3::DecorationButtonType::Spacer) return;
 
     const auto *win        = m_deco->window();
     const bool  active     = win->isActive();
@@ -128,7 +110,7 @@ void TrafficLightButton::paint(QPainter *painter, const QRectF &repaintArea) {
     }
 
     // Unfocused windows dim traffic lights to translucent graphite unless hovered
-    if (!active && !groupHover) {
+    if (!isEnabled() || (!active && !groupHover)) {
         fill = isLight ? QColor(0, 0, 0, 34) : QColor(255, 255, 255, 44);
         ring = isLight ? QColor(0, 0, 0, 46) : QColor(255, 255, 255, 58);
     } else if (pressed) {
@@ -158,7 +140,8 @@ void TrafficLightButton::paint(QPainter *painter, const QRectF &repaintArea) {
     }
 
     // macOS group-hover vector glyphs
-    if (groupHover) {
+    using Button = KDecoration3::DecorationButtonType;
+    if (groupHover || (type() != Button::Close && type() != Button::Minimize && type() != Button::Maximize)) {
         QPen glyphPen(glyph, 1.35, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
         painter->setPen(glyphPen);
         painter->setBrush(Qt::NoBrush);
@@ -226,7 +209,17 @@ void TrafficLightButton::paint(QPainter *painter, const QRectF &repaintArea) {
             break;
         }
         default: {
-            painter->drawEllipse(c, 1.5, 1.5);
+            if (type() == Button::Menu || type() == Button::ApplicationMenu) {
+                for (int y : {-2, 0, 2}) painter->drawLine(c + QPointF(-3, y), c + QPointF(3, y));
+            } else if (type() == Button::ContextHelp) {
+                QFont font = painter->font();
+                font.setPixelSize(10);
+                painter->setFont(font);
+                painter->drawText(g, Qt::AlignCenter, QStringLiteral("?"));
+            } else {
+                painter->drawEllipse(c, 2.5, 2.5);
+                if (isChecked()) painter->drawPoint(c);
+            }
             break;
         }
         }

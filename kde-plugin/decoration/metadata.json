@@ -1,10 +1,10 @@
 {
     "KPlugin": {
-        "Description": "Unified macOS Liquid Glass window decoration with authentic traffic lights and continuous corners",
+        "Description": "Unified macOS Liquid Glass window decoration with traffic lights and native rounded corners",
         "Id": "org.kde.libglass",
         "License": "MIT",
         "Name": "Liquid Glass",
-        "Version": "0.1.0"
+        "Version": "0.2.0"
     },
     "org.kde.kdecoration3": {
         "blur": true,

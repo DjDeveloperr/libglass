@@ -1,13 +1,10 @@
-# KWin Window Rules for Aurora Silicon / cupertino-kit Liquid Glass CSD apps.
-# Ensures our native macOS-chrome apps (Activity Monitor, Passwords, Cirrus,
-# Spotlight, Lyra, Apple Hub, iCloud Drive, Messages) never receive duplicate
-# server-side titlebars while standard KDE/Qt/GTK/XWayland apps get the unified
-# `org.kde.libglass` macOS titlebar.
-
-[libglass-csd-apps]
-Description=Liquid Glass CSD Apps (No Duplicate Titlebar)
-noborder=true
-noborderrule=2
-wmclass=(activity-monitor|passwords|cirrus|spotlight|lyra|orion|apple-hub|icloud-drive|enclave-messages|enclave-messages-cupertino)
+# Optional rule for normal CSD windows only. The installer merges the group
+# into the existing rule order. Never copy this file over kwinrulesrc.
+[libglass-csd-apps-v2]
+Description=Libglass CSD applications
+types=1
+decorationpolicy=0
+decorationpolicyrule=3
+wmclass=^(activity-monitor|passwords|cirrus|spotlight|lyra|orion|apple-hub|icloud-drive|enclave-messages|enclave-messages-cupertino)$
 wmclasscomplete=false
 wmclassmatch=3

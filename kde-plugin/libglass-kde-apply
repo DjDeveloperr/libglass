@@ -1,136 +1,331 @@
-#!/usr/bin/env bash
-# libglass-kde-apply — Configure KDE Plasma 6 to use the libglass Liquid Glass DE suite:
-#   - Enables KWin `libglass` compositor effect (and disables stock blur to avoid conflicts)
-#   - Sets `org.kde.libglass` KDecoration3 macOS unified titlebar + left traffic lights (XIA)
-#   - Applies `libglass-aurora` Plasma desktop theme for Liquid Glass taskbar/panels & popups
-#   - Merges KWin borderless rules for our CSD apps (Activity Monitor, Passwords, Cirrus, Spotlight, Lyra)
-#
-# Usage:
-#   libglass-kde-apply apply [--corner-radius 14] [--titlebar-height 36]
-#   libglass-kde-apply status
-#   libglass-kde-apply revert
+#!/usr/bin/env python3
+"""Offline, reversible KDE configuration. Never contact a running session."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
 
-set -euo pipefail
+ROOT = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+STATE = ROOT / "libglass-kde"
+FILES = ("kwinrc", "plasmarc", "kwinrulesrc")
+DECO = "org.kde.kdecoration2"  # KDecoration3 still uses this config group.
+RULE = "libglass-csd-apps-v2"
+OLD = "libglass-csd-apps"
 
-CMD="${1:-apply}"
-shift || true
 
-CORNER_RADIUS="14"
-TITLEBAR_HEIGHT="32"
+def read(path):
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink {path}")
+    if not path.exists():
+        return None
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+        raise ValueError(f"Expected a private regular file at {path}")
+    return path.read_bytes().decode("utf-8")
 
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --corner-radius)   CORNER_RADIUS="${2:?missing value}"; shift 2 ;;
-    --titlebar-height) TITLEBAR_HEIGHT="${2:?missing value}"; shift 2 ;;
-    *) echo "Unknown option: $1" >&2; exit 1 ;;
-  esac
-done
 
-KWRITE="$(command -v kwriteconfig6 || true)"
-KREAD="$(command -v kreadconfig6 || true)"
-QDBUS="$(command -v qdbus6 || command -v qdbus || true)"
+def write(path, value, expected):
+    if read(path) != expected:
+        raise ValueError(f"{path} changed concurrently. Retry after closing System Settings.")
+    if value == expected:
+        return
+    if value is None:
+        path.unlink()
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(value.encode())
+            tmp.flush()
+            if expected is not None:
+                os.fchmod(tmp.fileno(), path.stat().st_mode & 0o777)
+            os.fsync(tmp.fileno())
+            if read(path) != expected:
+                raise ValueError(f"{path} changed concurrently")
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
 
-if [[ -z "$KWRITE" || -z "$KREAD" ]]; then
-  echo "error: kwriteconfig6 / kreadconfig6 not found (install kf6 kconfig)" >&2
-  exit 1
-fi
 
-apply_rules() {
-  local rules_file="${XDG_CONFIG_HOME:-$HOME/.config}/kwinrulesrc"
-  local rule_id="libglass-csd-apps"
-  mkdir -p "$(dirname "$rules_file")"
-  touch "$rules_file"
+class Config:
+    """Edit only simple, unambiguous KConfig keys. Preserve comments and nested groups."""
+    def __init__(self, text):
+        self.lines = (text or "").splitlines(keepends=True)
 
-  if ! grep -q "^\[${rule_id}\]" "$rules_file" 2>/dev/null; then
-    local existing_rules
-    existing_rules="$("$KREAD" --file kwinrulesrc --group General --key rules || true)"
-    local new_rules
-    if [[ -z "$existing_rules" ]]; then
-      new_rules="$rule_id"
-    elif [[ ",$existing_rules," != *",$rule_id,"* ]]; then
-      new_rules="${existing_rules},${rule_id}"
-    else
-      new_rules="$existing_rules"
-    fi
-    local count
-    count="$(awk -F',' '{print NF}' <<< "$new_rules")"
-    "$KWRITE" --file kwinrulesrc --group General --key count "$count"
-    "$KWRITE" --file kwinrulesrc --group General --key rules "$new_rules"
-  fi
+    def text(self):
+        return "".join(self.lines)
 
-  "$KWRITE" --file kwinrulesrc --group "$rule_id" --key Description "Liquid Glass CSD Apps (No Duplicate Titlebar)"
-  "$KWRITE" --file kwinrulesrc --group "$rule_id" --key noborder --type bool true
-  "$KWRITE" --file kwinrulesrc --group "$rule_id" --key noborderrule 2
-  "$KWRITE" --file kwinrulesrc --group "$rule_id" --key wmclass "(activity-monitor|passwords|cirrus|spotlight|lyra|orion)"
-  "$KWRITE" --file kwinrulesrc --group "$rule_id" --key wmclasscomplete --type bool false
-  "$KWRITE" --file kwinrulesrc --group "$rule_id" --key wmclassmatch 3
-}
+    def group(self, name):
+        start = end = None
+        for i, line in enumerate(self.lines):
+            header = line.strip()
+            if not header.startswith("["):
+                continue
+            if start is not None and end is None:
+                end = i
+            if header in ("[$i]", f"[{name}][$i]", f"[{name}][$d]"):
+                raise ValueError(f"Protected KConfig group {name}")
+            if header == f"[{name}]":
+                if start is not None:
+                    raise ValueError(f"Duplicate group {name}")
+                start = i
+        return start, end if end is not None else len(self.lines)
 
-reload_kwin() {
-  if [[ -n "$QDBUS" ]] && "$QDBUS" org.kde.KWin /KWin >/dev/null 2>&1; then
-    "$QDBUS" org.kde.KWin /KWin reconfigure >/dev/null 2>&1 || true
-  fi
-}
+    def locate(self, group, key):
+        start, end = self.group(group)
+        found = value = None
+        if start is not None:
+            for i in range(start + 1, end):
+                name, eq, raw = self.lines[i].partition("=")
+                name = name.strip()
+                if name.startswith(key + "[") or (name == key and (not eq or found is not None)):
+                    raise ValueError(f"Ambiguous or protected key {group}/{key}")
+                if name == key:
+                    found, value = i, raw.strip()
+        return found, value
 
-case "$CMD" in
-  apply)
-    # 1. Enable libglass KWin effect & disable stock KWin blur (exclusiveGroup=blur)
-    "$KWRITE" --file kwinrc --group Plugins --key blurEnabled --type bool false
-    "$KWRITE" --file kwinrc --group Plugins --key libglassEnabled --type bool true
+    def get(self, group, key):
+        return self.locate(group, key)[1]
 
-    # 2. Configure Effect-libglass optics & macOS continuous corners
-    "$KWRITE" --file kwinrc --group Effect-libglass --key RoundWindows --type bool true
-    "$KWRITE" --file kwinrc --group Effect-libglass --key CornerRadius "$CORNER_RADIUS"
-    "$KWRITE" --file kwinrc --group Effect-libglass --key GlassPanels --type bool true
-    "$KWRITE" --file kwinrc --group Effect-libglass --key PanelCornerRadius "$CORNER_RADIUS"
-    "$KWRITE" --file kwinrc --group Effect-libglass --key BlurStrength "1.0"
-    "$KWRITE" --file kwinrc --group Effect-libglass --key FocusHairlineRim --type bool true
-    "$KWRITE" --file kwinrc --group Effect-libglass --key GlassBlurBehind --type bool true
+    def set(self, group, key, value):
+        i, old = self.locate(group, key)
+        if old == value:
+            return
+        if value is None:
+            del self.lines[i]
+            return
+        line = f"{key}={value}\n"
+        if i is not None:
+            self.lines[i] = line
+            return
+        start, end = self.group(group)
+        if end and not self.lines[end - 1].endswith("\n"):
+            self.lines[end - 1] += "\n"
+        if start is None:
+            self.lines.append(f"[{group}]\n")
+            self.lines.append(line)
+        else:
+            self.lines.insert(start + 1, line)
 
-    # 3. Activate macOS Unified Liquid Glass KDecoration3 with left traffic lights (XIA)
-    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key library "org.kde.libglass"
-    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key theme "Liquid Glass"
-    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key BorderSize "None"
-    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key ButtonsOnLeft "XIA"
-    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key ButtonsOnRight ""
-    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key ShowToolTips --type bool false
 
-    "$KWRITE" --file kwinrc --group org.kde.libglass --key TitleBarHeight "$TITLEBAR_HEIGHT"
-    "$KWRITE" --file kwinrc --group org.kde.libglass --key GlassTitleBar --type bool false
-    "$KWRITE" --file kwinrc --group org.kde.libglass --key UnifiedTitleBar --type bool true
+def rule_order(cfg):
+    order = cfg.get("General", "Order")
+    rules = cfg.get("General", "rules")
+    count = cfg.get("General", "count")
+    if order is not None and (rules is not None or count is not None):
+        raise ValueError("Mixed KWin rule formats. Save the rules in System Settings first.")
+    raw = order if order is not None else rules
+    ids = raw.split(",") if raw else []
+    if count is not None:
+        if not count.isdecimal() or int(count) > len(cfg.lines):
+            raise ValueError("Invalid KWin rule count")
+        if rules is None:
+            ids = [str(i + 1) for i in range(int(count))]
+        if len(ids) != int(count):
+            raise ValueError("KWin rule count and list disagree")
+    if len(set(ids)) != len(ids) or any(not i or cfg.group(i)[0] is None for i in ids):
+        raise ValueError("Missing or duplicate KWin rule group")
+    return ("rules" if rules is not None or count is not None else "Order"), ids
 
-    # 4. Activate Plasma Desktop Theme `libglass-aurora` (transparent panel & dialog shell)
-    "$KWRITE" --file plasmarc --group Theme --key name "libglass-aurora"
 
-    # 5. Keep our cupertino-kit / Rune CSD apps borderless (zero double titlebars)
-    apply_rules
+def add_rules(cfg, set_key):
+    key, ids = rule_order(cfg)
+    if cfg.group(RULE)[0] is not None or RULE in ids:
+        raise ValueError(f"Existing [{RULE}] group. Refusing to overwrite it.")
+    root = Path(__file__).resolve().parent
+    path = root / "config/libglass-kwinrulesrc"
+    if not path.exists():
+        path = root.parent / "share/libglass-kde/libglass-kwinrulesrc"
+    template = Config(path.read_text())
+    for field in ("Description", "types", "decorationpolicy", "decorationpolicyrule", "wmclass",
+                  "wmclasscomplete", "wmclassmatch"):
+        value = template.get(RULE, field)
+        if not value:
+            raise ValueError(f"Missing {field} in {path}")
+        set_key("kwinrulesrc", RULE, field, value)
+    ids.append(RULE)
+    set_key("kwinrulesrc", "General", key, ",".join(ids))
+    if key == "rules":
+        set_key("kwinrulesrc", "General", "count", str(len(ids)))
 
-    reload_kwin
-    echo "Applied KDE Plasma 6 Liquid Glass suite (effect=libglass, decoration=org.kde.libglass, theme=libglass-aurora)."
-    ;;
 
-  status)
-    echo "libglassEnabled : $("$KREAD" --file kwinrc --group Plugins --key libglassEnabled || true)"
-    echo "blurEnabled     : $("$KREAD" --file kwinrc --group Plugins --key blurEnabled || true)"
-    echo "decoration      : $("$KREAD" --file kwinrc --group org.kde.kdecoration2 --key library || true)"
-    echo "buttonsLeft     : $("$KREAD" --file kwinrc --group org.kde.kdecoration2 --key ButtonsOnLeft || true)"
-    echo "plasmaTheme     : $("$KREAD" --file plasmarc --group Theme --key name || true)"
-    ;;
+def remove_rule(cfg, name):
+    key, ids = rule_order(cfg)
+    if name in ids:
+        ids.remove(name)
+        cfg.set("General", key, ",".join(ids))
+        if key == "rules":
+            cfg.set("General", "count", str(len(ids)))
+    start, end = cfg.group(name)
+    if start is not None:
+        del cfg.lines[start:end]
 
-  revert)
-    "$KWRITE" --file kwinrc --group Plugins --key libglassEnabled --type bool false
-    "$KWRITE" --file kwinrc --group Plugins --key blurEnabled --type bool true
-    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key library "org.kde.breeze"
-    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key theme "Breeze"
-    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key ButtonsOnLeft "M"
-    "$KWRITE" --file kwinrc --group org.kde.kdecoration2 --key ButtonsOnRight "IAX"
-    "$KWRITE" --file plasmarc --group Theme --key name "breeze-dark"
-    reload_kwin
-    echo "Reverted KDE Plasma 6 to stock Breeze + KWin blur."
-    ;;
 
-  *)
-    echo "Usage: $0 [apply|status|revert]" >&2
-    exit 1
-    ;;
-esac
+def changes(args, originals):
+    configs = {name: Config(text) for name, text in originals.items()}
+    keys = []
+
+    def set_key(name, group, key, value):
+        cfg = configs[name]
+        old = cfg.get(group, key)
+        if old != value:
+            keys.append([name, group, key, old, value])
+            cfg.set(group, key, value)
+
+    if args.effect:
+        set_key("kwinrc", "Plugins", "libglassEnabled", "true")
+    if args.decoration:
+        for key, value in (("library", "org.kde.libglass"), ("ButtonsOnLeft", "XIA"), ("ButtonsOnRight", "")):
+            set_key("kwinrc", DECO, key, value)
+        if args.titlebar_height is not None:
+            set_key("kwinrc", "org.kde.libglass", "TitleBarHeight", str(args.titlebar_height))
+        if args.corner_radius is not None:
+            set_key("kwinrc", "Effect-libglass", "CornerRadius", str(args.corner_radius))
+    if args.theme:
+        set_key("plasmarc", "Theme", "name", "libglass-aurora")
+    if args.rules:
+        add_rules(configs["kwinrulesrc"], set_key)
+    return {name: cfg.text() or originals[name] for name, cfg in configs.items()}, keys
+
+
+def revert(journal, current):
+    result = current.copy()
+    for name, text in current.items():
+        before, after = journal["before"][name], journal["after"][name]
+        if before == after or text == before:
+            continue
+        if text == after:
+            result[name] = before
+        elif text is not None:
+            # KWin may have rewritten the file, migrated rules, or saved
+            # unrelated settings. Only undo keys that still have our values.
+            cfg = Config(text)
+            if name == "kwinrulesrc":
+                remove_rule(cfg, RULE)
+            else:
+                for file, group, key, old, applied in journal["keys"]:
+                    if file == name and cfg.get(group, key) == applied:
+                        cfg.set(group, key, old)
+            result[name] = cfg.text()
+    return result
+
+
+def recover_legacy(current):
+    # The old CLI saved no originals. Clear known overrides only on request.
+    kw, plasma, rules = (Config(current[name]) for name in FILES)
+    if kw.get("Plugins", "libglassEnabled") == "true":
+        kw.set("Plugins", "libglassEnabled", "false")
+    if kw.get(DECO, "library") == "org.kde.libglass":
+        kw.set(DECO, "library", None)
+        for key, value in (("theme", "Liquid Glass"), ("ButtonsOnLeft", "XIA"),
+                           ("ButtonsOnRight", ""), ("BorderSize", "None"), ("ShowToolTips", "false")):
+            if kw.get(DECO, key) == value:
+                kw.set(DECO, key, None)
+        if kw.get("Plugins", "blurEnabled") == "false":
+            kw.set("Plugins", "blurEnabled", None)
+    if plasma.get("Theme", "name") == "libglass-aurora":
+        plasma.set("Theme", "name", None)
+    if rules.get(OLD, "Description") == "Liquid Glass CSD Apps (No Duplicate Titlebar)":
+        # v0.1 appended a legacy list even when KWin already used Order.
+        if (rules.get("General", "Order") is not None
+                and rules.get("General", "rules") == OLD and rules.get("General", "count") == "1"):
+            rules.set("General", "rules", None)
+            rules.set("General", "count", None)
+        remove_rule(rules, OLD)
+    return {name: cfg.text() or ("" if current[name] is not None else None)
+            for name, cfg in zip(FILES, (kw, plasma, rules))}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", nargs="?", default="status",
+                        choices=("apply", "status", "revert", "recover-legacy"))
+    for part in ("effect", "decoration", "theme", "rules"):
+        group = parser.add_mutually_exclusive_group()
+        group.add_argument("--with-" + part, dest=part, action="store_true")
+        group.add_argument("--no-" + part, dest=part, action="store_false")
+        parser.set_defaults(**{part: part == "effect"})
+    parser.add_argument("--corner-radius", type=int, choices=range(25))
+    parser.add_argument("--titlebar-height", type=int, choices=range(26, 49))
+    args = parser.parse_args()
+    if not ROOT.is_absolute():
+        parser.error("XDG_CONFIG_HOME must be absolute")
+    active = STATE / "active.json"
+    if args.command == "status":
+        print("Active backup", active if active.exists() else "none")
+        kw = Config(read(ROOT / "kwinrc"))
+        for group, key in (("Plugins", "libglassEnabled"), ("Plugins", "blurEnabled"),
+                           (DECO, "library"), (DECO, "ButtonsOnLeft"), (DECO, "ButtonsOnRight")):
+            print(key, kw.get(group, key))
+        print("Plasma theme", Config(read(ROOT / "plasmarc")).get("Theme", "name"))
+        return
+    if STATE.is_symlink():
+        raise ValueError(f"Refusing symlink {STATE}")
+    if args.command == "revert" and not active.exists():
+        print("No saved preset. Nothing changed. For pre-0.2 installs see recover-legacy.")
+        return
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = os.open(STATE, os.O_DIRECTORY)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    previous = read(active)
+    # Do not require access to unselected files (for example a symlinked
+    # Plasma profile). Only read and restore the files owned by this preset.
+    selected = set(FILES)
+    if args.command == "apply":
+        selected = set()
+        if args.effect or args.decoration:
+            selected.add("kwinrc")
+        if args.theme:
+            selected.add("plasmarc")
+        if args.rules:
+            selected.add("kwinrulesrc")
+    elif args.command == "revert" and previous:
+        journal = json.loads(previous)
+        selected = {name for name in FILES if journal["before"][name] != journal["after"][name]}
+    current = {name: read(ROOT / name) if name in selected else None for name in FILES}
+    if args.command == "revert":
+        if not previous:
+            return
+        target = revert(json.loads(previous), current)
+    elif previous is not None:
+        if (args.command == "apply" and json.loads(previous)["options"] == vars(args)
+                and json.loads(previous)["after"] == current):
+            print("Preset already recorded. Revert before applying again.")
+            return
+        raise ValueError("Revert the active preset first. Its original backup is intact.")
+    elif args.command == "recover-legacy":
+        target = recover_legacy(current)
+        backup = STATE / "before-legacy-recovery.json"
+        if current != target:
+            write(backup, json.dumps(current), None)
+    else:
+        target, keys = changes(args, current)
+        if not keys:
+            print("No settings to change.")
+            return
+        write(active, json.dumps(dict(before=current, after=target, keys=keys, options=vars(args))), None)
+    done = []
+    try:
+        for name in FILES:
+            if target[name] != current[name]:
+                write(ROOT / name, target[name], current[name])
+                done.append(name)
+    except Exception:
+        for name in reversed(done):
+            write(ROOT / name, current[name], target[name])
+        if args.command == "apply":
+            active.unlink()
+        raise
+    if args.command == "revert":
+        active.unlink()
+    print("Finished", args.command, "in", ROOT, "— sign out and back in to reload.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        sys.exit(f"libglass-kde-apply: {error}")

@@ -1,14 +1,10 @@
 {
     "KPlugin": {
         "Category": "Appearance",
-        "Description": "Real-time Liquid Glass compositor engine (libglass SHM protocol, macOS continuous window corners, optical taskbar & glass surfaces)",
-        "EnabledByDefault": true,
+        "Description": "Liquid Glass backdrops for registered libglass client regions",
+        "EnabledByDefault": false,
         "License": "MIT",
         "Name": "Liquid Glass (libglass)",
-        "Version": "0.1.0"
-    },
-    "org.kde.kwin.effect": {
-        "exclusiveGroup": "blur",
-        "video": ""
+        "Version": "0.2.0"
     }
 }

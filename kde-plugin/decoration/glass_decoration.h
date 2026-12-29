@@ -15,12 +15,6 @@
 
 namespace LibGlassKde {
 
-struct SidebarSplitInfo {
-    bool  found   = false;
-    qreal width   = 0.0;
-    bool  isLight = false;
-};
-
 class GlassDecoration : public KDecoration3::Decoration {
     Q_OBJECT
 
@@ -42,8 +36,6 @@ private:
     void updateButtonsGeometry();
     void updateBlurAndRadius();
     void updateShadow();
-    void refreshSidebarSplit();
-    SidebarSplitInfo detectSidebarSplit() const;
 
     QColor titleBarFillColor() const;
     QColor titleTextColor() const;
@@ -56,7 +48,6 @@ private:
     bool  m_glassTitleBar      = false;
     bool  m_unifiedTitleBar    = true;
     bool  m_buttonGroupHovered = false;
-    SidebarSplitInfo m_cachedSplit {};
 };
 
 } // namespace LibGlassKde

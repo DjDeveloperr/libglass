@@ -6,18 +6,11 @@
             }
         ],
         "Category": "Plasma Theme",
-        "Description": "Transparent optical shell for Plasma 6 panels and popups, powered by the KWin libglass Liquid Glass compositor engine",
+        "Description": "Dark Plasma panels and dialogs with a self-contained background",
         "Id": "libglass-aurora",
         "License": "MIT",
         "Name": "Liquid Glass (Aurora)",
-        "Version": "0.1.0"
+        "Version": "0.2.0"
     },
-    "X-Plasma-API": "6.0",
-    "fallbackTheme": "breeze-dark",
-    "contrastEffect": {
-        "enabled": false
-    },
-    "adaptiveTransparency": {
-        "enabled": true
-    }
+    "X-Plasma-API": "5.0"
 }

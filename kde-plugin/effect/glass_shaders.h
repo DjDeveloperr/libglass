@@ -9,7 +9,6 @@
  *   3. C^2 curved-lip Snell refraction + RGB chromatic dispersion
  *   4. Pure smoked crystal absorption + adaptive bright-backdrop legibility guard
  *   5. 360-degree focus-aware Fresnel hairline rim + optional drop shadow
- *   6. Continuous-corner window clipper & specular rim pass for macOS window corners
  *
  * SPDX-License-Identifier: MIT
  */
@@ -25,22 +24,6 @@ inline QByteArray shaderHeader(bool isGles) {
         return QByteArrayLiteral("#version 300 es\nprecision highp float;\n");
     }
     return QByteArrayLiteral("#version 330 core\n");
-}
-
-// Vertex shader driven by KWin's standard GLVertex2D (attribute 0 = position, 1 = texcoord)
-inline QByteArray quadVertShader(bool isGles) {
-    return shaderHeader(isGles) + QByteArrayLiteral(R"(
-layout(location = 0) in vec2 a_pos;
-layout(location = 1) in vec2 a_uv;
-
-uniform mat4 u_mvp;
-out vec2 v_uv;
-
-void main() {
-    gl_Position = u_mvp * vec4(a_pos, 0.0, 1.0);
-    v_uv = a_uv;
-}
-)");
 }
 
 // Fullscreen triangle vertex shader for FBO blur passes (no VBO needed; works on GL 3.3 + GLES 3.0)
@@ -92,7 +75,7 @@ void main() {
 )");
 }
 
-// Unified Liquid Glass optical fragment shader (matches libglass_hypr.cpp bit-for-bit)
+// Unified Liquid Glass optical fragment shader
 inline QByteArray glassFragShader(bool isGles) {
     return shaderHeader(isGles) + QByteArrayLiteral(R"(
 in vec2 v_uv;
@@ -171,7 +154,8 @@ vec2 to_tex_uv(vec2 logical_uv) {
     if (u_flip_y > 0.5) {
         c.y = 1.0 - c.y;
     }
-    return c * u_buf_scale;
+    vec2 edge = 0.5 / vec2(textureSize(u_blur_tex, 0));
+    return clamp(c * u_buf_scale, edge, u_buf_scale - edge);
 }
 
 void main() {
@@ -179,7 +163,8 @@ void main() {
         discard;
     }
 
-    vec2 px        = v_uv * u_canvas_size;
+    vec2 local = vec2(v_uv.x, u_flip_y > 0.5 ? 1.0 - v_uv.y : v_uv.y);
+    vec2 px        = local * u_canvas_size;
     vec2 center    = u_glass_pos + u_glass_size * 0.5;
     vec2 half_size = u_glass_size * 0.5 * u_scale;
     vec4 radii     = u_radii * u_scale;
@@ -237,9 +222,9 @@ void main() {
     vec2 shift_b    = (refr_b.xy / max(-refr_b.z, 0.45)) * thickness + mag_shift;
 
     vec2 inv_size = 1.0 / max(u_canvas_size, vec2(1.0));
-    vec2 uv_r = to_tex_uv(v_uv + shift_r * inv_size);
-    vec2 uv_g = to_tex_uv(v_uv + shift_g * inv_size);
-    vec2 uv_b = to_tex_uv(v_uv + shift_b * inv_size);
+    vec2 uv_r = to_tex_uv(local + shift_r * inv_size);
+    vec2 uv_g = to_tex_uv(local + shift_g * inv_size);
+    vec2 uv_b = to_tex_uv(local + shift_b * inv_size);
 
     vec3 refracted = vec3(
         texture(u_blur_tex, uv_r).r,
@@ -252,7 +237,7 @@ void main() {
     bool is_l       = u_is_light > 0.5;
     float bg_luma   = dot(refracted, vec3(0.2126, 0.7152, 0.0722));
     float adaptive  = is_l
-        ? smoothstep(0.45, 0.05, bg_luma) * u_optics2.x
+        ? (1.0 - smoothstep(0.05, 0.45, bg_luma)) * u_optics2.x
         : smoothstep(0.50, 0.92, bg_luma) * u_optics2.x;
     float tint_a    = clamp(u_tint.a + adaptive, 0.0, 0.80);
     vec3 col        = mix(refracted, u_tint.rgb, tint_a);
@@ -264,12 +249,12 @@ void main() {
         float spec_tl = pow(max(dot(n2, light_tl), 0.0), 2.1);
         float spec_br = pow(max(dot(n2, light_br), 0.0), 2.3);
 
-        float rim_line    = smoothstep(1.25, 0.0, edge_dist);
+        float rim_line    = (1.0 - smoothstep(0.0, 1.25, edge_dist));
         float bright_damp = 1.0 - smoothstep(0.60, 0.96, bg_luma) * 0.30;
         float spec_power  = u_optics.w * bright_damp;
 
         float key_rim   = rim_line * (0.30 + 0.70 * spec_tl + 0.36 * spec_br) * spec_power;
-        float inner_lip = smoothstep(2.0, 0.35, edge_dist) * (1.0 - rim_line * 0.65);
+        float inner_lip = (1.0 - smoothstep(0.35, 2.0, edge_dist)) * (1.0 - rim_line * 0.65);
         vec3 lip_lift   = refracted * 0.08 * bright_damp
                         * inner_lip * (0.22 + 0.38 * spec_tl + 0.20 * spec_br);
 
@@ -283,77 +268,6 @@ void main() {
     vec3 out_rgb  = col * body_a;
     float out_a   = body_a + shadow_alpha * (1.0 - body_a);
     fragColor     = vec4(out_rgb, out_a);
-}
-)");
-}
-
-// Continuous-corner macOS window clipper & hairline rim shader:
-// Clips any redirected window (SSD or CSD) to exact Apple Core Animation continuous
-// corners (`CONTINUOUS_K = 1.52866483`) and overlays a subtle focus-aware hairline rim.
-inline QByteArray cornerClipFragShader(bool isGles) {
-    return shaderHeader(isGles) + QByteArrayLiteral(R"(
-in vec2 v_uv;
-out vec4 fragColor;
-
-uniform sampler2D u_win_tex;
-uniform vec2 u_win_size;     // logical window size (w, h)
-uniform vec2 u_uv_scale;     // (devW / allocW, devH / allocH)
-uniform vec4 u_radii;        // per-corner radii [tl, tr, br, bl] (logical px)
-uniform float u_dpi_scale;   // HiDPI scale
-uniform float u_opacity;     // window opacity [0..1]
-uniform float u_rim_alpha;   // subtle focus-aware hairline outline alpha
-uniform float u_is_light;    // 0.0 dark rim highlight, 1.0 light-mode crisp border
-uniform float u_flip_y;      // 1.0 to flip Y when sampling offscreen FBO
-
-float sd_continuous_4(vec2 p, vec2 half_size, vec4 radii_in) {
-    float r_top = (p.x < 0.0) ? radii_in.x : radii_in.y;
-    float r_bot = (p.x < 0.0) ? radii_in.w : radii_in.z;
-    float r = clamp((p.y < 0.0) ? r_top : r_bot, 0.0, min(half_size.x, half_size.y));
-
-    if (r <= 0.5) {
-        vec2 q = abs(p) - half_size;
-        return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0);
-    }
-    const float CONTINUOUS_K = 1.52866483;
-    float e = min(CONTINUOUS_K * r, min(half_size.x, half_size.y));
-    vec2 q = half_size - abs(p);
-    vec2 v = vec2(e) - q;
-    if (v.x <= 0.0 || v.y <= 0.0) {
-        return max(-q.x, -q.y);
-    }
-    float u = atan(v.y, v.x) * (4.0 / 3.14159265) - 1.0;
-    float u2 = u * u;
-    return length(v) - e * (1.14602295 + u2 * (-0.37573161 + u2 * (0.30796609 - 0.07724354 * u2)));
-}
-
-void main() {
-    vec2 px        = v_uv * u_win_size;
-    vec2 half_size = u_win_size * 0.5;
-    vec2 rel       = px - half_size;
-
-    float d  = sd_continuous_4(rel, half_size, u_radii);
-    float aa = max(0.75 / max(u_dpi_scale, 1.0), 0.35);
-    float cov = 1.0 - smoothstep(-aa, aa, d);
-    if (cov <= 0.001) {
-        discard;
-    }
-
-    vec2 suv = (u_flip_y > 0.5 ? vec2(v_uv.x, 1.0 - v_uv.y) : v_uv) * u_uv_scale;
-    vec4 tex = texture(u_win_tex, suv);
-
-    // Subtle macOS 1px inner hairline border around the continuous window contour
-    if (u_rim_alpha > 0.001 && tex.a > 0.05) {
-        float edge_dist = max(-d, 0.0);
-        float rim = smoothstep(1.35, 0.0, edge_dist);
-        // Slightly stronger along top edge like macOS window specular catchlight
-        float top_boost = mix(1.0, 1.45, smoothstep(0.1, -0.8, rel.y / max(half_size.y, 1.0)));
-        vec3 rim_rgb = u_is_light > 0.5 ? vec3(0.0) : vec3(1.0);
-        float a = clamp(rim * u_rim_alpha * top_boost, 0.0, 0.35);
-        // Premultiplied alpha blend of rim over window surface
-        tex.rgb = mix(tex.rgb, rim_rgb * tex.a, a);
-    }
-
-    fragColor = tex * (cov * u_opacity);
 }
 )");
 }
