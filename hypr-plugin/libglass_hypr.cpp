@@ -527,12 +527,75 @@ precision highp float;
 uniform samplerExternalOES u_surf_tex;
 )";
 
+static const char* SHADOW_EXTRACT_BODY = R"(
+in vec2 v_uv;
+out vec4 fragColor;
+
+uniform vec2 u_surf_origin;
+uniform vec2 u_surf_scale;
+uniform float u_base_alpha;
+
+void main() {
+    vec2 suv = u_surf_origin + v_uv * u_surf_scale;
+    float cov = 0.0;
+    if (suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0) {
+        float a = texture(u_surf_tex, suv).a;
+        cov = smoothstep(0.004, max(u_base_alpha * 0.80, 0.045), a);
+    }
+    fragColor = vec4(cov, cov, 0.0, 1.0);
+}
+)";
+
+static const char* SHADOW_BLUR_FRAG = R"(#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_tex;
+uniform vec2 u_uv_size;
+uniform vec2 u_uv_min;
+uniform vec2 u_uv_max;
+uniform vec2 u_dir_texel;
+uniform vec2 u_sigmas;
+uniform float u_radius;
+
+vec2 sample_zero(vec2 uv) {
+    if (uv.x < 0.0 || uv.x > u_uv_size.x || uv.y < 0.0 || uv.y > u_uv_size.y)
+        return vec2(0.0);
+    return texture(u_tex, clamp(uv, u_uv_min, u_uv_max)).rg;
+}
+
+void main() {
+    int r = int(u_radius);
+    vec2 inv_2s2 = vec2(0.5) / max(u_sigmas * u_sigmas, vec2(0.01));
+    vec2 base_uv = v_uv * u_uv_size;
+
+    vec2 sum  = sample_zero(base_uv);
+    vec2 wsum = vec2(1.0);
+    for (int i = 1; i <= 32; ++i) {
+        if (i > r) break;
+        float fi = float(i);
+        vec2 w   = exp(-(fi * fi) * inv_2s2);
+        vec2 off = u_dir_texel * fi;
+        vec2 s   = sample_zero(base_uv + off) + sample_zero(base_uv - off);
+        sum     += s * w;
+        wsum    += 2.0 * w;
+    }
+    fragColor = vec4(sum / wsum, 0.0, 1.0);
+}
+)";
+
 static const char* MASKED_GLASS_BODY = R"(
 in vec2 v_uv;
 out vec4 fragColor;
 
 uniform sampler2D u_blur_tex;
+uniform sampler2D u_shadow_tex;
 uniform vec2 u_buf_scale;      // (blurVisW / maskAllocW, blurVisH / maskAllocH)
+uniform vec2 u_shadow_scale;   // (shW / maskAllocW, shH / maskAllocH)
+uniform vec2 u_shadow_min;     // (0.5 / maskAllocW, 0.5 / maskAllocH)
+uniform vec2 u_shadow_max;     // ((shW - 0.5) / maskAllocW, (shH - 0.5) / maskAllocH)
+uniform vec4 u_edge_fade;      // (left, right, top, bottom) 1.0 for interior edge, 0.0 for screen bezel
 uniform vec2 u_canvas_size;    // visible canvas size in logical px
 uniform vec2 u_surf_origin;    // surface UV at v_uv=(0,0)
 uniform vec2 u_surf_scale;     // surface UV span across v_uv=[0..1]
@@ -561,51 +624,46 @@ float sample_cov(vec2 suv) {
     return smoothstep(0.004, max(u_base_alpha * 0.80, 0.045), a);
 }
 
+float sample_shadow_channel(vec2 uv, bool wide) {
+    vec2 edge_pad  = 3.0 / max(u_canvas_size, vec2(1.0));
+    vec2 in_bounds = smoothstep(-edge_pad, vec2(0.0), uv)
+                   * (1.0 - smoothstep(vec2(1.0), vec2(1.0) + edge_pad, uv));
+    float m = in_bounds.x * in_bounds.y;
+    if (m <= 0.001) return 0.0;
+    vec2 tex_uv = clamp(uv * u_shadow_scale, u_shadow_min, u_shadow_max);
+    vec2 s      = texture(u_shadow_tex, tex_uv).rg;
+    return (wide ? s.r : s.g) * m;
+}
+
+float compute_shadow(vec2 uv) {
+    if (u_optics.y <= 0.001) return 0.0;
+
+    vec2 inv_canvas = 1.0 / max(u_canvas_size, vec2(1.0));
+    float sh_wide   = sample_shadow_channel(uv - vec2(0.0, 8.5) * inv_canvas, true);
+    float sh_tight  = sample_shadow_channel(uv - vec2(0.0, 2.0) * inv_canvas, false);
+
+    vec2 px         = uv * u_canvas_size;
+    float d_left    = mix(1e5, px.x, u_edge_fade.x);
+    float d_right   = mix(1e5, u_canvas_size.x - px.x, u_edge_fade.y);
+    float d_top     = mix(1e5, px.y, u_edge_fade.z);
+    float d_bottom  = mix(1e5, u_canvas_size.y - px.y, u_edge_fade.w);
+    float edge_dist = min(min(d_left, d_right), min(d_top, d_bottom));
+    float edge_fade = smoothstep(0.0, 10.0, edge_dist);
+
+    return clamp((sh_wide * 0.28 + sh_tight * 0.16) * u_opacity * u_optics.y * edge_fade, 0.0, 0.34);
+}
+
 void main() {
     if (u_opacity <= 0.001) {
         discard;
     }
 
-    vec2 suv      = u_surf_origin + v_uv * u_surf_scale;
+    vec2 suv       = u_surf_origin + v_uv * u_surf_scale;
     float body_cov = sample_cov(suv);
+    float shadow_a = (body_cov < 0.999) ? compute_shadow(v_uv) : 0.0;
 
-    // Outside card silhouette: fast early-out or soft elevated drop shadow
+    // Outside card silhouette: smooth Gaussian-blurred elevated drop shadow
     if (body_cov <= 0.0005) {
-        if (u_optics.y <= 0.001) discard;
-
-        // Cheap 5-tap broad bounding check — discards empty overlay pixels immediately
-        float p_c  = sample_cov(suv + vec2(0.0, -9.0) * u_surf_px);
-        float p_t  = sample_cov(suv + vec2(0.0, -22.0) * u_surf_px);
-        float p_r  = sample_cov(suv + vec2(15.0, -10.0) * u_surf_px);
-        float p_l  = sample_cov(suv + vec2(-15.0, -10.0) * u_surf_px);
-        float p_b  = sample_cov(suv + vec2(0.0, 6.0) * u_surf_px);
-        if (p_c + p_t + p_r + p_l + p_b <= 0.001) discard;
-
-        float sh_tight = (
-            sample_cov(suv + vec2(0.0, -3.0) * u_surf_px) * 0.34 +
-            sample_cov(suv + vec2(3.5, -3.0) * u_surf_px) * 0.18 +
-            sample_cov(suv + vec2(-3.5, -3.0) * u_surf_px) * 0.18 +
-            sample_cov(suv + vec2(0.0, 2.0) * u_surf_px) * 0.14 +
-            sample_cov(suv + vec2(5.5, -1.0) * u_surf_px) * 0.08 +
-            sample_cov(suv + vec2(-5.5, -1.0) * u_surf_px) * 0.08
-        );
-        float sh_wide = (
-            p_c * 0.24 +
-            sample_cov(suv + vec2(9.0, -9.0) * u_surf_px) * 0.14 +
-            sample_cov(suv + vec2(-9.0, -9.0) * u_surf_px) * 0.14 +
-            sample_cov(suv + vec2(0.0, -18.0) * u_surf_px) * 0.12 +
-            sample_cov(suv + vec2(15.0, -14.0) * u_surf_px) * 0.08 +
-            sample_cov(suv + vec2(-15.0, -14.0) * u_surf_px) * 0.08 +
-            sample_cov(suv + vec2(12.0, -2.0) * u_surf_px) * 0.07 +
-            sample_cov(suv + vec2(-12.0, -2.0) * u_surf_px) * 0.07 +
-            p_b * 0.06
-        );
-
-        vec2 px = v_uv * u_canvas_size;
-        float canvas_edge = min(min(px.x, u_canvas_size.x - px.x),
-                                min(px.y, u_canvas_size.y - px.y));
-        float edge_fade = smoothstep(0.0, 12.0, canvas_edge);
-        float shadow_a  = clamp((sh_wide * 0.25 + sh_tight * 0.15) * u_opacity * u_optics.y * edge_fade, 0.0, 0.34);
         if (shadow_a <= 0.001) discard;
         fragColor = vec4(0.0, 0.0, 0.0, shadow_a);
         return;
@@ -683,52 +741,81 @@ void main() {
     col = clamp(col + vec3(grain), vec3(0.0), vec3(1.0));
 
     float body_a = body_cov * u_opacity;
-    fragColor    = vec4(col * body_a, body_a);
+    float out_a  = body_a + shadow_a * (1.0 - body_a);
+    fragColor    = vec4(col * body_a, out_a);
 }
 )";
 
 // -----------------------------------------------------------------------------
 // Grow-Only Shared GPU Pipeline (zero per-frame texture reallocations!)
 // -----------------------------------------------------------------------------
-struct SMaskedUniforms {
-    GLint uBlurTex    = -1;
+struct SShadowExtractUniforms {
     GLint uSurfTex    = -1;
-    GLint uBufScale   = -1;
-    GLint uCanvasSize = -1;
     GLint uSurfOrigin = -1;
     GLint uSurfScale  = -1;
-    GLint uSurfPx     = -1;
-    GLint uOpacity    = -1;
-    GLint uDpiScale   = -1;
     GLint uBaseAlpha  = -1;
-    GLint uTint       = -1;
-    GLint uOptics     = -1;
 
     void fetch(GLuint prog) {
         if (!prog) return;
-        uBlurTex    = glGetUniformLocation(prog, "u_blur_tex");
         uSurfTex    = glGetUniformLocation(prog, "u_surf_tex");
-        uBufScale   = glGetUniformLocation(prog, "u_buf_scale");
-        uCanvasSize = glGetUniformLocation(prog, "u_canvas_size");
         uSurfOrigin = glGetUniformLocation(prog, "u_surf_origin");
         uSurfScale  = glGetUniformLocation(prog, "u_surf_scale");
-        uSurfPx     = glGetUniformLocation(prog, "u_surf_px");
-        uOpacity    = glGetUniformLocation(prog, "u_opacity");
-        uDpiScale   = glGetUniformLocation(prog, "u_dpi_scale");
         uBaseAlpha  = glGetUniformLocation(prog, "u_base_alpha");
-        uTint       = glGetUniformLocation(prog, "u_tint");
-        uOptics     = glGetUniformLocation(prog, "u_optics");
+    }
+};
+
+struct SMaskedUniforms {
+    GLint uBlurTex     = -1;
+    GLint uShadowTex   = -1;
+    GLint uSurfTex     = -1;
+    GLint uBufScale    = -1;
+    GLint uShadowScale = -1;
+    GLint uShadowMin   = -1;
+    GLint uShadowMax   = -1;
+    GLint uEdgeFade    = -1;
+    GLint uCanvasSize  = -1;
+    GLint uSurfOrigin  = -1;
+    GLint uSurfScale   = -1;
+    GLint uSurfPx      = -1;
+    GLint uOpacity     = -1;
+    GLint uDpiScale    = -1;
+    GLint uBaseAlpha   = -1;
+    GLint uTint        = -1;
+    GLint uOptics      = -1;
+
+    void fetch(GLuint prog) {
+        if (!prog) return;
+        uBlurTex     = glGetUniformLocation(prog, "u_blur_tex");
+        uShadowTex   = glGetUniformLocation(prog, "u_shadow_tex");
+        uSurfTex     = glGetUniformLocation(prog, "u_surf_tex");
+        uBufScale    = glGetUniformLocation(prog, "u_buf_scale");
+        uShadowScale = glGetUniformLocation(prog, "u_shadow_scale");
+        uShadowMin   = glGetUniformLocation(prog, "u_shadow_min");
+        uShadowMax   = glGetUniformLocation(prog, "u_shadow_max");
+        uEdgeFade    = glGetUniformLocation(prog, "u_edge_fade");
+        uCanvasSize  = glGetUniformLocation(prog, "u_canvas_size");
+        uSurfOrigin  = glGetUniformLocation(prog, "u_surf_origin");
+        uSurfScale   = glGetUniformLocation(prog, "u_surf_scale");
+        uSurfPx      = glGetUniformLocation(prog, "u_surf_px");
+        uOpacity     = glGetUniformLocation(prog, "u_opacity");
+        uDpiScale    = glGetUniformLocation(prog, "u_dpi_scale");
+        uBaseAlpha   = glGetUniformLocation(prog, "u_base_alpha");
+        uTint        = glGetUniformLocation(prog, "u_tint");
+        uOptics      = glGetUniformLocation(prog, "u_optics");
     }
 };
 
 struct SGlassGL {
-    bool   ready            = false;
-    bool   failed           = false;
-    GLuint vao              = 0;
-    GLuint blurProg         = 0;
-    GLuint glassProg        = 0;
-    GLuint masked2dProg     = 0;
-    GLuint maskedExtProg    = 0;
+    bool   ready                = false;
+    bool   failed               = false;
+    GLuint vao                  = 0;
+    GLuint blurProg             = 0;
+    GLuint glassProg            = 0;
+    GLuint masked2dProg         = 0;
+    GLuint maskedExtProg        = 0;
+    GLuint shadowExtract2dProg  = 0;
+    GLuint shadowExtractExtProg = 0;
+    GLuint shadowBlurProg       = 0;
 
     int    allocW      = 0;
     int    allocH      = 0;
@@ -769,8 +856,19 @@ struct SGlassGL {
     GLint uGlassOptics     = -1;
     GLint uGlassOptics2    = -1;
 
-    SMaskedUniforms uMasked2d;
-    SMaskedUniforms uMaskedExt;
+    SMaskedUniforms        uMasked2d;
+    SMaskedUniforms        uMaskedExt;
+    SShadowExtractUniforms uShadowExtract2d;
+    SShadowExtractUniforms uShadowExtractExt;
+
+    // Shadow blur uniforms
+    GLint uShBlurTex    = -1;
+    GLint uShBlurUvSize = -1;
+    GLint uShBlurUvMin  = -1;
+    GLint uShBlurUvMax  = -1;
+    GLint uShBlurDir    = -1;
+    GLint uShBlurSigmas = -1;
+    GLint uShBlurRadius = -1;
 
     static GLuint compileShader(GLenum type, const char* src) {
         GLuint sh = glCreateShader(type);
@@ -821,12 +919,30 @@ struct SGlassGL {
             return false;
         }
 
-        std::string src2d  = std::string(MASKED_GLASS_HEADER_2D) + MASKED_GLASS_BODY;
-        std::string srcExt = std::string(MASKED_GLASS_HEADER_EXT) + MASKED_GLASS_BODY;
-        masked2dProg       = linkProgram(FULLSCREEN_VERT, src2d.c_str());
-        maskedExtProg      = linkProgram(FULLSCREEN_VERT, srcExt.c_str());
+        std::string src2d    = std::string(MASKED_GLASS_HEADER_2D) + MASKED_GLASS_BODY;
+        std::string srcExt   = std::string(MASKED_GLASS_HEADER_EXT) + MASKED_GLASS_BODY;
+        masked2dProg         = linkProgram(FULLSCREEN_VERT, src2d.c_str());
+        maskedExtProg        = linkProgram(FULLSCREEN_VERT, srcExt.c_str());
         uMasked2d.fetch(masked2dProg);
         uMaskedExt.fetch(maskedExtProg);
+
+        std::string shSrc2d  = std::string(MASKED_GLASS_HEADER_2D) + SHADOW_EXTRACT_BODY;
+        std::string shSrcExt = std::string(MASKED_GLASS_HEADER_EXT) + SHADOW_EXTRACT_BODY;
+        shadowExtract2dProg  = linkProgram(FULLSCREEN_VERT, shSrc2d.c_str());
+        shadowExtractExtProg = linkProgram(FULLSCREEN_VERT, shSrcExt.c_str());
+        uShadowExtract2d.fetch(shadowExtract2dProg);
+        uShadowExtractExt.fetch(shadowExtractExtProg);
+
+        shadowBlurProg = linkProgram(FULLSCREEN_VERT, SHADOW_BLUR_FRAG);
+        if (shadowBlurProg) {
+            uShBlurTex    = glGetUniformLocation(shadowBlurProg, "u_tex");
+            uShBlurUvSize = glGetUniformLocation(shadowBlurProg, "u_uv_size");
+            uShBlurUvMin  = glGetUniformLocation(shadowBlurProg, "u_uv_min");
+            uShBlurUvMax  = glGetUniformLocation(shadowBlurProg, "u_uv_max");
+            uShBlurDir    = glGetUniformLocation(shadowBlurProg, "u_dir_texel");
+            uShBlurSigmas = glGetUniformLocation(shadowBlurProg, "u_sigmas");
+            uShBlurRadius = glGetUniformLocation(shadowBlurProg, "u_radius");
+        }
 
         uBlurTex      = glGetUniformLocation(blurProg, "u_tex");
         uBlurUvOrigin = glGetUniformLocation(blurProg, "u_uv_origin");
@@ -909,10 +1025,13 @@ struct SGlassGL {
         delFbo(maskSrcFbo);  delTex(maskSrcTex);
         delFbo(maskTmpFbo);  delTex(maskTmpTex);
         delFbo(maskBlurFbo); delTex(maskBlurTex);
-        if (blurProg)      { glDeleteProgram(blurProg);      blurProg      = 0; }
-        if (glassProg)     { glDeleteProgram(glassProg);     glassProg     = 0; }
-        if (masked2dProg)  { glDeleteProgram(masked2dProg);  masked2dProg  = 0; }
-        if (maskedExtProg) { glDeleteProgram(maskedExtProg); maskedExtProg = 0; }
+        if (blurProg)             { glDeleteProgram(blurProg);             blurProg             = 0; }
+        if (glassProg)            { glDeleteProgram(glassProg);            glassProg            = 0; }
+        if (masked2dProg)         { glDeleteProgram(masked2dProg);         masked2dProg         = 0; }
+        if (maskedExtProg)        { glDeleteProgram(maskedExtProg);        maskedExtProg        = 0; }
+        if (shadowExtract2dProg)  { glDeleteProgram(shadowExtract2dProg);  shadowExtract2dProg  = 0; }
+        if (shadowExtractExtProg) { glDeleteProgram(shadowExtractExtProg); shadowExtractExtProg = 0; }
+        if (shadowBlurProg)       { glDeleteProgram(shadowBlurProg);       shadowBlurProg       = 0; }
         if (vao)           { glDeleteVertexArrays(1, &vao);  vao           = 0; }
         allocW = allocH = 0;
         maskAllocW = maskAllocH = 0;
@@ -937,7 +1056,7 @@ struct SGLStateGuard {
     GLboolean colorMask[4]  = {};
     GLint     blendEqRgb = 0, blendEqA = 0;
     GLint     blendSrcRgb = 0, blendDstRgb = 0, blendSrcA = 0, blendDstA = 0;
-    GLint     program = 0, vao = 0, activeTex = 0, tex0 = 0, tex1_2d = 0, tex1_ext = 0;
+    GLint     program = 0, vao = 0, activeTex = 0, tex0 = 0, tex1_2d = 0, tex1_ext = 0, tex2_2d = 0;
 
     SGLStateGuard() {
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
@@ -964,6 +1083,8 @@ struct SGLStateGuard {
         glActiveTexture(GL_TEXTURE1);
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex1_2d);
         glGetIntegerv(GL_TEXTURE_BINDING_EXTERNAL_OES, &tex1_ext);
+        glActiveTexture(GL_TEXTURE2);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex2_2d);
     }
 
     ~SGLStateGuard() {
@@ -981,6 +1102,8 @@ struct SGLStateGuard {
         glBlendFuncSeparate(blendSrcRgb, blendDstRgb, blendSrcA, blendDstA);
         glUseProgram(static_cast<GLuint>(program));
         glBindVertexArray(static_cast<GLuint>(vao));
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(tex2_2d));
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(tex1_2d));
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, static_cast<GLuint>(tex1_ext));
@@ -1232,6 +1355,7 @@ struct SMaskedGlassDrawSpec {
     float                blurSigma      = 5.6f;
     float                refractPx      = 9.5f;
     float                shadowStrength = 0.88f;
+    float                shadowSigma    = 10.5f;
     float                adaptiveMax    = 0.28f;
     float                saturation     = 1.20f;
     float                tint[4]        = {0.0f, 0.0f, 0.0f, 0.36f};
@@ -1368,7 +1492,101 @@ class CLibGlassMaskedPassElement : public IPassElement {
         runMaskBlur(g_gl.maskTmpFbo, g_gl.maskSrcTex, invAllocW, 0.0f);
         runMaskBlur(g_gl.maskBlurFbo, g_gl.maskTmpTex, 0.0f, invAllocH);
 
-        // Composite alpha-masked Liquid Glass + drop shadow directly into live currentFB
+        float visX0      = static_cast<float>(visRx0) / scale;
+        float visY0      = static_cast<float>(visRy0) / scale;
+        float visCanvasW = static_cast<float>(visW) / scale;
+        float visCanvasH = static_cast<float>(visH) / scale;
+
+        float surfW       = static_cast<float>(m_spec.monLocalSurf.width);
+        float surfH       = static_cast<float>(m_spec.monLocalSurf.height);
+        float surfOriginX = (visX0 - static_cast<float>(m_spec.monLocalSurf.x)) / surfW;
+        float surfOriginY = (visY0 - static_cast<float>(m_spec.monLocalSurf.y)) / surfH;
+        float surfScaleX  = visCanvasW / surfW;
+        float surfScaleY  = visCanvasH / surfH;
+
+        glActiveTexture(GL_TEXTURE1);
+        GLenum surfTarget = isExt ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
+        glBindTexture(surfTarget, m_spec.surfTex->m_texID);
+        glTexParameteri(surfTarget, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(surfTarget, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(surfTarget, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(surfTarget, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+        // True separable dual-Gaussian alpha-mask drop shadow (reuses maskSrc/maskTmp after maskBlurFbo is done)
+        float  effShadowStrength = m_spec.shadowStrength;
+        float  shScaleX          = bufScaleX;
+        float  shScaleY          = bufScaleY;
+        float  shMinX            = bufMinX;
+        float  shMinY            = bufMinY;
+        float  shMaxX            = bufMaxX;
+        float  shMaxY            = bufMaxY;
+
+        GLuint                        shExtProg = isExt ? g_gl.shadowExtractExtProg : g_gl.shadowExtract2dProg;
+        const SShadowExtractUniforms& shExtUni  = isExt ? g_gl.uShadowExtractExt : g_gl.uShadowExtract2d;
+
+        if (effShadowStrength > 0.001f && shExtProg && g_gl.shadowBlurProg) {
+            int shW = std::clamp(static_cast<int>(std::lround(visCanvasW * 0.5f)), 4, blurW);
+            int shH = std::clamp(static_cast<int>(std::lround(visCanvasH * 0.5f)), 4, blurH);
+
+            shScaleX = static_cast<float>(shW) / static_cast<float>(g_gl.maskAllocW);
+            shScaleY = static_cast<float>(shH) / static_cast<float>(g_gl.maskAllocH);
+            shMinX   = 0.5f * invAllocW;
+            shMinY   = 0.5f * invAllocH;
+            shMaxX   = (static_cast<float>(shW) - 0.5f) * invAllocW;
+            shMaxY   = (static_cast<float>(shH) - 0.5f) * invAllocH;
+
+            glViewport(0, 0, shW, shH);
+
+            // 1. Extract silhouette alpha mask into maskSrcFbo (.rg)
+            glBindFramebuffer(GL_FRAMEBUFFER, g_gl.maskSrcFbo);
+            glUseProgram(shExtProg);
+            glUniform1i(shExtUni.uSurfTex, 1);
+            glUniform2f(shExtUni.uSurfOrigin, surfOriginX, surfOriginY);
+            glUniform2f(shExtUni.uSurfScale, surfScaleX, surfScaleY);
+            glUniform1f(shExtUni.uBaseAlpha, m_spec.baseAlpha);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+
+            // 2. Separable dual-sigma Gaussian blur (wide ambient in .r, tight contact in .g)
+            float shPxPerLogX = static_cast<float>(shW) / std::max(visCanvasW, 1.0f);
+            float shPxPerLogY = static_cast<float>(shH) / std::max(visCanvasH, 1.0f);
+            float wideLog     = std::max(m_spec.shadowSigma, 2.0f);
+            float tightLog    = std::clamp(wideLog * 0.27f, 1.8f, 3.2f);
+
+            float wideSigX  = std::max(wideLog * shPxPerLogX, 1.2f);
+            float tightSigX = std::max(tightLog * shPxPerLogX, 0.85f);
+            float radX      = std::clamp(std::ceil(wideSigX * 2.8f), 3.0f, 32.0f);
+
+            float wideSigY  = std::max(wideLog * shPxPerLogY, 1.2f);
+            float tightSigY = std::max(tightLog * shPxPerLogY, 0.85f);
+            float radY      = std::clamp(std::ceil(wideSigY * 2.8f), 3.0f, 32.0f);
+
+            glUseProgram(g_gl.shadowBlurProg);
+            glUniform1i(g_gl.uShBlurTex, 0);
+            glUniform2f(g_gl.uShBlurUvSize, shScaleX, shScaleY);
+            glUniform2f(g_gl.uShBlurUvMin, shMinX, shMinY);
+            glUniform2f(g_gl.uShBlurUvMax, shMaxX, shMaxY);
+            glActiveTexture(GL_TEXTURE0);
+
+            // H-pass: maskSrcTex -> maskTmpFbo
+            glBindFramebuffer(GL_FRAMEBUFFER, g_gl.maskTmpFbo);
+            glBindTexture(GL_TEXTURE_2D, g_gl.maskSrcTex);
+            glUniform2f(g_gl.uShBlurDir, invAllocW, 0.0f);
+            glUniform2f(g_gl.uShBlurSigmas, wideSigX, tightSigX);
+            glUniform1f(g_gl.uShBlurRadius, radX);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+
+            // V-pass: maskTmpTex -> maskSrcFbo
+            glBindFramebuffer(GL_FRAMEBUFFER, g_gl.maskSrcFbo);
+            glBindTexture(GL_TEXTURE_2D, g_gl.maskTmpTex);
+            glUniform2f(g_gl.uShBlurDir, 0.0f, invAllocH);
+            glUniform2f(g_gl.uShBlurSigmas, wideSigY, tightSigY);
+            glUniform1f(g_gl.uShBlurRadius, radY);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        } else {
+            effShadowStrength = 0.0f;
+        }
+
+        // Composite alpha-masked Liquid Glass + smooth Gaussian drop shadow into live currentFB
         glBindFramebuffer(GL_FRAMEBUFFER, glfb->getFBID());
         glViewport(visRx0, visRy0, visW, visH);
 
@@ -1382,27 +1600,23 @@ class CLibGlassMaskedPassElement : public IPassElement {
         glUniform1i(uni.uBlurTex, 0);
 
         glActiveTexture(GL_TEXTURE1);
-        GLenum surfTarget = isExt ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
         glBindTexture(surfTarget, m_spec.surfTex->m_texID);
-        glTexParameteri(surfTarget, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(surfTarget, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(surfTarget, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(surfTarget, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glUniform1i(uni.uSurfTex, 1);
 
-        float visX0      = static_cast<float>(visRx0) / scale;
-        float visY0      = static_cast<float>(visRy0) / scale;
-        float visCanvasW = static_cast<float>(visW) / scale;
-        float visCanvasH = static_cast<float>(visH) / scale;
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, g_gl.maskSrcTex);
+        glUniform1i(uni.uShadowTex, 2);
 
-        float surfW       = static_cast<float>(m_spec.monLocalSurf.width);
-        float surfH       = static_cast<float>(m_spec.monLocalSurf.height);
-        float surfOriginX = (visX0 - static_cast<float>(m_spec.monLocalSurf.x)) / surfW;
-        float surfOriginY = (visY0 - static_cast<float>(m_spec.monLocalSurf.y)) / surfH;
-        float surfScaleX  = visCanvasW / surfW;
-        float surfScaleY  = visCanvasH / surfH;
+        float edgeFadeLeft   = (visRx0 > 0) ? 1.0f : 0.0f;
+        float edgeFadeRight  = (visRx1 < fbW) ? 1.0f : 0.0f;
+        float edgeFadeTop    = (visRy0 > 0) ? 1.0f : 0.0f;
+        float edgeFadeBottom = (visRy1 < fbH) ? 1.0f : 0.0f;
 
         glUniform2f(uni.uBufScale, bufScaleX, bufScaleY);
+        glUniform2f(uni.uShadowScale, shScaleX, shScaleY);
+        glUniform2f(uni.uShadowMin, shMinX, shMinY);
+        glUniform2f(uni.uShadowMax, shMaxX, shMaxY);
+        glUniform4f(uni.uEdgeFade, edgeFadeLeft, edgeFadeRight, edgeFadeTop, edgeFadeBottom);
         glUniform2f(uni.uCanvasSize, visCanvasW, visCanvasH);
         glUniform2f(uni.uSurfOrigin, surfOriginX, surfOriginY);
         glUniform2f(uni.uSurfScale, surfScaleX, surfScaleY);
@@ -1411,7 +1625,7 @@ class CLibGlassMaskedPassElement : public IPassElement {
         glUniform1f(uni.uDpiScale, scale);
         glUniform1f(uni.uBaseAlpha, m_spec.baseAlpha);
         glUniform4f(uni.uTint, m_spec.tint[0], m_spec.tint[1], m_spec.tint[2], m_spec.tint[3]);
-        glUniform4f(uni.uOptics, m_spec.refractPx, m_spec.shadowStrength, m_spec.adaptiveMax, m_spec.saturation);
+        glUniform4f(uni.uOptics, m_spec.refractPx, effShadowStrength, m_spec.adaptiveMax, m_spec.saturation);
 
         glDrawArrays(GL_TRIANGLES, 0, 3);
         return {};
@@ -2099,7 +2313,7 @@ static void queueShellWidgetGlassForMonitor(Render::CRenderContext& ctx, PHLMONI
                         return;
 
                     const bool   compact = (pbox.height < 48.0);
-                    const double pad     = compact ? 16.0 : 28.0;
+                    const double pad     = compact ? 24.0 : 36.0;
 
                     const double cx0 = std::max(mx0, pbox.x - pad);
                     const double cy0 = std::max(my0, pbox.y - pad);
@@ -2117,6 +2331,7 @@ static void queueShellWidgetGlassForMonitor(Render::CRenderContext& ctx, PHLMONI
                     spec.blurSigma      = compact ? 4.6f : 5.6f;
                     spec.refractPx      = compact ? 5.5f : 9.5f;
                     spec.shadowStrength = compact ? 0.68f : 0.88f;
+                    spec.shadowSigma    = compact ? 6.5f : 10.5f;
                     spec.adaptiveMax    = 0.28f;
                     spec.saturation     = 1.20f;
                     spec.tint[0]        = 0.0f;
